@@ -1,0 +1,232 @@
+rules_version = '2';
+
+// قواعد Firestore الموحدة لمشروع خطابة مسيار (twnew-ec6bd)
+// تُنشر هذه القواعد على قاعدة البيانات المسماة:
+// ai-studio-khatabamisyar-f77330c6-9c65-4a98-9af0-263a0d7a12c0
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // --- دوال التحقق المساعدة ---
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedMember() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        request.auth.token.admin == true ||
+        request.auth.token.role == 'admin'
+      );
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    // منع تخزين الصور بصيغة Base64 داخل Firestore نهائياً (القسم 8)
+    function isNotBase64Field(data, fieldName) {
+      return !(fieldName in data)
+          || !(data[fieldName] is string)
+          || !data[fieldName].matches('^data:image/.*');
+    }
+
+    function hasNoBase64ProfileMedia(data) {
+      return isNotBase64Field(data, 'photoUrl')
+          && isNotBase64Field(data, 'avatar')
+          && isNotBase64Field(data, 'image')
+          && isNotBase64Field(data, 'imageUrl')
+          && isNotBase64Field(data, 'photo');
+    }
+
+    function hasNoBase64StoryMedia(data) {
+      return isNotBase64Field(data, 'photoUrl')
+          && isNotBase64Field(data, 'mediaUrl')
+          && isNotBase64Field(data, 'authorAvatar');
+    }
+
+    function hasNoBase64MessageMedia(data) {
+      return isNotBase64Field(data, 'text')
+          && isNotBase64Field(data, 'mediaUrl');
+    }
+
+    function hasNoBase64ConversationMedia(data) {
+      return isNotBase64Field(data, 'lastMessage')
+          && isNotBase64Field(data, 'participantAPhoto')
+          && isNotBase64Field(data, 'participantBPhoto');
+    }
+
+    // التحقق من عدم وجود حظر متبادل بين مستخدمين
+    function isNotBlocked(otherUid) {
+      return !exists(/databases/$(database)/documents/blocks/$(request.auth.uid + '_' + otherUid))
+          && !exists(/databases/$(database)/documents/blocks/$(otherUid + '_' + request.auth.uid));
+    }
+
+    // --- 0. مجموعة حسابات الأعضاء (users) ---
+    match /users/{userId} {
+      allow read: if isOwner(userId) || isAdmin();
+      // منع أي مستخدم عادي من منح نفسه صلاحية الإدارة ومنع حفظ Base64
+      allow create: if isOwner(userId)
+                    && isNotBase64Field(request.resource.data, 'avatarUrl')
+                    && (!('role' in request.resource.data) || request.resource.data.role != 'admin')
+                    && (!('isAdmin' in request.resource.data) || request.resource.data.isAdmin != true);
+      allow update: if isNotBase64Field(request.resource.data, 'avatarUrl')
+                    && ((isOwner(userId)
+                        && (!('role' in request.resource.data) || request.resource.data.role == resource.data.get('role', 'member'))
+                        && (!('isAdmin' in request.resource.data) || request.resource.data.isAdmin == resource.data.get('isAdmin', false)))
+                    || isAdmin());
+      allow delete: if isOwner(userId) || isAdmin();
+    }
+
+    // --- 1. مجموعة الملفات والإعلانات (profiles) ---
+    match /profiles/{profileId} {
+      // السماح للجميع (زوار وأعضاء) بقراءة جميع العروض القديمة والجديدة فوراً
+      allow read: if true;
+
+      // الإنشاء الفوري لأي عضو مسجل الدخول (مع شرط العمر 18+ ومنع Base64) أو للإدارة
+      allow create: if (isSignedIn()
+                      && request.resource.data.ownerId == request.auth.uid
+                      && request.resource.data.age is int
+                      && request.resource.data.age >= 18
+                      && hasNoBase64ProfileMedia(request.resource.data))
+                    || isAdmin();
+
+      // التعديل والحذف للمالك أو الإدارة فقط مع منع Base64
+      allow update: if (isOwner(resource.data.ownerId) || isAdmin())
+                    && (!('age' in request.resource.data) || request.resource.data.age >= 18)
+                    && hasNoBase64ProfileMedia(request.resource.data);
+
+      allow delete: if isOwner(resource.data.ownerId) || isAdmin();
+    }
+
+    // --- 2. مجموعة الخطابات المعتمدات (Matchmakers - بحرف M كبير) ---
+    match /Matchmakers/{username} {
+      // السماح للجميع بقراءة الخطابات مع فلترة المؤرشف داخل الكود
+      allow read: if true;
+
+      // منع التسجيل الذاتي للخطابات: الإدارة فقط تنشئ وتعدل الحسابات
+      allow create, update, delete: if isAdmin();
+    }
+
+    // فصل كلمات مرور الخطابات في مجموعة محمية للإدارة فقط لمنع كشفها في الاستعلامات العامة
+    match /MatchmakerSecrets/{username} {
+      allow read, write: if isAdmin();
+    }
+
+    // --- 3. مجموعة المحادثات (conversations) ---
+    match /conversations/{conversationId} {
+      // منع الزوار غير المسجلين تماماً: القراءة والكتابة لطرفي المحادثة أو الإدارة فقط
+      allow read: if isSignedIn() && (
+        request.auth.uid in resource.data.participants || isAdmin()
+      );
+
+      allow create: if isSignedIn()
+                    && request.auth.uid in request.resource.data.participants
+                    && request.resource.data.participants.size() == 2
+                    && hasNoBase64ConversationMedia(request.resource.data);
+
+      allow update: if isSignedIn()
+                    && (request.auth.uid in resource.data.participants || isAdmin())
+                    && hasNoBase64ConversationMedia(request.resource.data);
+
+      allow delete: if isAdmin();
+    }
+
+    // --- 4. مجموعة الرسائل (messages) ---
+    match /messages/{messageId} {
+      allow read: if isSignedIn() && (
+        request.auth.uid == resource.data.senderId ||
+        request.auth.uid == resource.data.receiverId ||
+        isAdmin()
+      );
+
+      // إرسال الرسالة يتطلب مستخدماً مسجل الدخول وعدم وجود حظر متبادل ومنع Base64
+      allow create: if isSignedIn()
+                    && request.resource.data.senderId == request.auth.uid
+                    && request.resource.data.receiverId is string
+                    && isNotBlocked(request.resource.data.receiverId)
+                    && hasNoBase64MessageMedia(request.resource.data);
+
+      // تحديث حالة القراءة (isRead) للمستلم أو ترحيل الصورة للمرسل
+      allow update: if (isSignedIn()
+                        && request.auth.uid == resource.data.receiverId
+                        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isRead', 'status']))
+                    || ((isOwner(resource.data.senderId) || isAdmin())
+                        && hasNoBase64MessageMedia(request.resource.data));
+
+      allow delete: if isOwner(resource.data.senderId) || isAdmin();
+    }
+
+    // --- 5. مجموعة القصص والحالات لمدة 24 ساعة (stories) ---
+    match /stories/{storyId} {
+      // السماح للجميع (بما في ذلك الزوار) بقراءة الحالات فوراً مع فلترة المنتهي بعد 24 ساعة داخل الكود
+      allow read: if true;
+
+      allow create: if (isSignedIn()
+                      && request.resource.data.ownerId == request.auth.uid
+                      && request.resource.data.expiresAt > request.time
+                      && hasNoBase64StoryMedia(request.resource.data))
+                    || isAdmin();
+
+      // السماح بتحديث المشاهدات للمستخدمين المسجلين أو التعديل من المالك أو الإدارة مع منع Base64
+      allow update: if isSignedIn()
+                    && hasNoBase64StoryMedia(request.resource.data)
+                    && (
+                      isOwner(resource.data.ownerId) ||
+                      isAdmin() ||
+                      request.resource.data.diff(resource.data).affectedKeys().hasOnly(['viewers', 'viewsCount'])
+                    );
+
+      allow delete: if isOwner(resource.data.ownerId) || isAdmin();
+    }
+
+    // --- 6. المفضلة والمتابعات (favorites و follows) ---
+    match /favorites/{docId} {
+      allow read, delete: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+    }
+
+    match /follows/{docId} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() && request.resource.data.followerId == request.auth.uid;
+      allow delete: if isSignedIn() && resource.data.followerId == request.auth.uid;
+    }
+
+    // --- 7. الإشعارات (notifications) ---
+    match /notifications/{notificationId} {
+      allow read, update, delete: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isSignedIn() || isAdmin();
+    }
+
+    // --- 8. البلاغات (reports) ---
+    match /reports/{reportId} {
+      allow create: if isSignedIn() && request.resource.data.reporterId == request.auth.uid;
+      allow read, update, delete: if isAdmin();
+    }
+
+    // --- 9. الحظر (blocks) ---
+    // معرف الوثيقة الموحد: {blockerId}_{blockedId}
+    match /blocks/{blockId} {
+      allow read: if isSignedIn() && (
+        resource.data.blockerId == request.auth.uid ||
+        resource.data.blockedId == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isSignedIn()
+                    && request.resource.data.blockerId == request.auth.uid
+                    && blockId == request.auth.uid + '_' + request.resource.data.blockedId;
+      allow delete: if isSignedIn() && (
+        resource.data.blockerId == request.auth.uid || isAdmin()
+      );
+    }
+
+    // --- إغلاق أي مسار غير مصرح به افتراضياً ---
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

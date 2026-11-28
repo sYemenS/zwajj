@@ -1,0 +1,268 @@
+package com.aistudio.khatabamisyar.xyzabc.chat
+
+import android.content.Context
+import android.net.Uri
+import com.aistudio.khatabamisyar.xyzabc.media.MediaManager
+import com.aistudio.khatabamisyar.xyzabc.safety.SafetyRepository
+import com.google.firebase.Timestamp
+import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.storage.FirebaseStorage
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.UUID
+
+/**
+ * مستودع المراسلات الموحد لتطبيق «خطابة مسيار» (القسم 8).
+ * يعتمد على المعرف الحتمي للمحادثة، الفرز من جهة العميل، الحفظ المحلي في SharedPreferences،
+ * فحص الحظر عبر SafetyRepository (القسم 14)، ورفع الوسائط عبر MediaManager (القسم 4).
+ */
+
+data class ChatMessage(
+    val id: String,
+    val conversationId: String,
+    val senderId: String,
+    val receiverId: String,
+    val text: String,
+    val type: String = "text", // "text" | "image" | "audio"
+    val isRead: Boolean = false,
+    val createdAtMs: Long = 0L
+)
+
+class ChatRepository(
+    private val context: Context,
+    private val firestore: FirebaseFirestore,
+    private val storage: FirebaseStorage,
+    private val safetyRepository: SafetyRepository
+) {
+    companion object {
+        private const val COLLECTION_CONVERSATIONS = "conversations"
+        private const val COLLECTION_MESSAGES = "messages"
+        private const val PREFS_NAME = "khataba_chat_cache"
+
+        /**
+         * بناء معرف الغرفة الحتمي الموحد بين الويب وأندرويد (مرتب أبجدياً).
+         */
+        fun buildConversationId(uid1: String, uid2: String, listingId: String? = null): String {
+            val sorted = listOf(uid1, uid2).sorted()
+            return if (!listingId.isNullOrBlank()) {
+                "${listingId}_${sorted[0]}_${sorted[1]}"
+            } else {
+                "${sorted[0]}_${sorted[1]}"
+            }
+        }
+    }
+
+    private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    /**
+     * الاستماع الحي لرسائل المحادثة مع الفرز من جهة العميل وحفظ نسخة محلية فورية في SharedPreferences.
+     */
+    fun observeMessages(conversationId: String): Flow<List<ChatMessage>> = callbackFlow {
+        // إرسال النسخة المخزنة محلياً فوراً قبل استجابة الشبكة
+        val cached = loadCachedMessages(conversationId)
+        if (cached.isNotEmpty()) {
+            trySend(cached)
+        }
+
+        val registration = firestore.collection(COLLECTION_MESSAGES)
+            .whereEqualTo("conversationId", conversationId)
+            .addSnapshotListener { snapshot, error ->
+                if (error != null) {
+                    close(error)
+                    return@addSnapshotListener
+                }
+                val messages = snapshot?.documents.orEmpty().map { doc ->
+                    ChatMessage(
+                        id = doc.getString("id") ?: doc.id,
+                        conversationId = doc.getString("conversationId") ?: conversationId,
+                        senderId = doc.getString("senderId") ?: "",
+                        receiverId = doc.getString("receiverId") ?: "",
+                        text = doc.getString("text") ?: "",
+                        type = doc.getString("type") ?: "text",
+                        isRead = doc.getBoolean("isRead") ?: false,
+                        createdAtMs = doc.getTimestamp("createdAt")?.toDate()?.time ?: 0L
+                    )
+                }.sortedBy { it.createdAtMs }
+
+                saveCachedMessages(conversationId, messages)
+                trySend(messages)
+            }
+
+        awaitClose { registration.remove() }
+    }
+
+    /**
+     * إرسال رسالة نصية مع التحقق من عدم وجود حظر متبادل وتحديث ملخص المحادثة.
+     */
+    suspend fun sendTextMessage(
+        senderId: String,
+        senderName: String,
+        receiverId: String,
+        receiverName: String,
+        text: String,
+        listingId: String? = null
+    ): Result<ChatMessage> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanText = text.trim()
+            require(cleanText.isNotEmpty()) { "لا يمكن إرسال رسالة فارغة" }
+            ensureNotBlocked(senderId, receiverId)
+
+            val conversationId = buildConversationId(senderId, receiverId, listingId)
+            val messageId = UUID.randomUUID().toString()
+            persistMessage(
+                conversationId = conversationId,
+                messageId = messageId,
+                senderId = senderId,
+                senderName = senderName,
+                receiverId = receiverId,
+                receiverName = receiverName,
+                content = cleanText,
+                type = "text"
+            )
+        }
+    }
+
+    /**
+     * إرسال صورة أو رسالة صوتية عبر MediaManager (القسم 4) حصراً.
+     */
+    suspend fun sendMediaMessage(
+        senderId: String,
+        senderName: String,
+        receiverId: String,
+        receiverName: String,
+        mediaUri: Uri,
+        mimeType: String,
+        listingId: String? = null
+    ): Result<ChatMessage> = withContext(Dispatchers.IO) {
+        runCatching {
+            ensureNotBlocked(senderId, receiverId)
+            val conversationId = buildConversationId(senderId, receiverId, listingId)
+            val messageId = UUID.randomUUID().toString()
+
+            val uploaded = MediaManager.uploadChatMedia(
+                context = context,
+                storage = storage,
+                conversationId = conversationId,
+                messageId = messageId,
+                mediaUri = mediaUri,
+                mimeType = mimeType
+            ).getOrThrow()
+
+            val mediaType = if (mimeType.startsWith("audio/")) "audio" else "image"
+            persistMessage(
+                conversationId = conversationId,
+                messageId = messageId,
+                senderId = senderId,
+                senderName = senderName,
+                receiverId = receiverId,
+                receiverName = receiverName,
+                content = uploaded.downloadUrl,
+                type = mediaType
+            )
+        }
+    }
+
+    private suspend fun ensureNotBlocked(senderId: String, receiverId: String) {
+        val blocked = safetyRepository.isBlockedBetween(senderId, receiverId).getOrDefault(false)
+        require(!blocked) { "تعذر الإرسال لوجود حظر بين الحسابين" }
+    }
+
+    private suspend fun persistMessage(
+        conversationId: String,
+        messageId: String,
+        senderId: String,
+        senderName: String,
+        receiverId: String,
+        receiverName: String,
+        content: String,
+        type: String
+    ): ChatMessage {
+        val now = Timestamp.now()
+        val nowMs = now.toDate().time
+
+        val convPayload = hashMapOf(
+            "participants" to listOf(senderId, receiverId).sorted(),
+            "participantNames" to mapOf(senderId to senderName, receiverId to receiverName),
+            "lastMessage" to when (type) {
+                "image" -> "صورة"
+                "audio" -> "رسالة صوتية"
+                else -> content
+            },
+            "lastMessageAt" to now,
+            "lastSenderId" to senderId,
+            "updatedAt" to now
+        )
+        firestore.collection(COLLECTION_CONVERSATIONS)
+            .document(conversationId)
+            .set(convPayload, com.google.firebase.firestore.SetOptions.merge())
+            .await()
+
+        val msgPayload = hashMapOf(
+            "id" to messageId,
+            "conversationId" to conversationId,
+            "senderId" to senderId,
+            "receiverId" to receiverId,
+            "text" to content,
+            "type" to type,
+            "isRead" to false,
+            "createdAt" to now
+        )
+        firestore.collection(COLLECTION_MESSAGES).document(messageId).set(msgPayload).await()
+
+        return ChatMessage(
+            id = messageId,
+            conversationId = conversationId,
+            senderId = senderId,
+            receiverId = receiverId,
+            text = content,
+            type = type,
+            isRead = false,
+            createdAtMs = nowMs
+        )
+    }
+
+    private fun saveCachedMessages(conversationId: String, messages: List<ChatMessage>) {
+        val arr = JSONArray()
+        messages.takeLast(100).forEach { m ->
+            arr.put(
+                JSONObject().apply {
+                    put("id", m.id)
+                    put("conversationId", m.conversationId)
+                    put("senderId", m.senderId)
+                    put("receiverId", m.receiverId)
+                    put("text", m.text)
+                    put("type", m.type)
+                    put("isRead", m.isRead)
+                    put("createdAtMs", m.createdAtMs)
+                }
+            )
+        }
+        prefs.edit().putString("conv_$conversationId", arr.toString()).apply()
+    }
+
+    private fun loadCachedMessages(conversationId: String): List<ChatMessage> {
+        val raw = prefs.getString("conv_$conversationId", null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            List(arr.length()) { i ->
+                val obj = arr.getJSONObject(i)
+                ChatMessage(
+                    id = obj.optString("id"),
+                    conversationId = obj.optString("conversationId", conversationId),
+                    senderId = obj.optString("senderId"),
+                    receiverId = obj.optString("receiverId"),
+                    text = obj.optString("text"),
+                    type = obj.optString("type", "text"),
+                    isRead = obj.optBoolean("isRead", false),
+                    createdAtMs = obj.optLong("createdAtMs", 0L)
+                )
+            }
+        }.getOrDefault(emptyList())
+    }
+}

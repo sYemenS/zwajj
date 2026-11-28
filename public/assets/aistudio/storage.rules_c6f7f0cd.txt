@@ -1,0 +1,55 @@
+rules_version = '2';
+
+// قواعد Firebase Storage الموحدة لمشروع خطابة مسيار
+// حاوية التخزين: twnew-ec6bd.firebasestorage.app
+
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedMember() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isImage() {
+      return request.resource.contentType.matches('image/.*')
+          && request.resource.size <= 5 * 1024 * 1024; // حد أقصى 5 ميجابايت
+    }
+
+    function isVideo() {
+      return request.resource.contentType.matches('video/.*')
+          && request.resource.size <= 25 * 1024 * 1024; // حد أقصى 25 ميجابايت
+    }
+
+    function isAudio() {
+      return request.resource.contentType.matches('audio/.*')
+          && request.resource.size <= 10 * 1024 * 1024; // حد أقصى 10 ميجابايت
+    }
+
+    // --- وسائط القصص (القسم 4 و9) ---
+    // المسار: stories/{ownerId}/{storyId}
+    match /stories/{ownerId}/{storyId} {
+      allow read: if isSignedIn();
+      allow create, update: if isVerifiedMember()
+                            && request.auth.uid == ownerId
+                            && (isImage() || isVideo());
+      allow delete: if isSignedIn() && request.auth.uid == ownerId;
+    }
+
+    // --- وسائط المراسلات (القسم 4 و8) ---
+    // المسار: chat/{conversationId}/{messageId}
+    match /chat/{conversationId}/{messageId} {
+      allow read: if isSignedIn();
+      allow create: if isVerifiedMember() && (isImage() || isAudio());
+      allow delete: if isSignedIn();
+    }
+
+    // --- إغلاق جميع المسارات الأخرى افتراضياً ---
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

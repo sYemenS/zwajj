@@ -1,0 +1,127 @@
+rules_version = '2';
+
+// قواعد Firebase Storage الموحدة لمشروع خطابة مسيار
+// حاوية التخزين: twnew-ec6bd.firebasestorage.app
+
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedMember() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        request.auth.token.admin == true ||
+        request.auth.token.role == 'admin'
+      );
+    }
+
+    // التحقق من أن المستخدم طرف في المحادثة عبر معرف المحادثة الموحد ({listingId}_{uid1}_{uid2} أو {uid1}_{uid2}) أو بيانات الملف
+    function isChatParticipant(conversationId) {
+      return isSignedIn() && (
+        conversationId.matches('.*(^|_)' + request.auth.uid + '(_|$).*') ||
+        (resource != null && resource.metadata != null && (
+          resource.metadata['senderId'] == request.auth.uid ||
+          resource.metadata['receiverId'] == request.auth.uid
+        )) ||
+        isAdmin()
+      );
+    }
+
+    function isImage() {
+      return request.resource.contentType.matches('image/.*')
+          && request.resource.size <= 5 * 1024 * 1024; // حد أقصى 5 ميجابايت
+    }
+
+    function isVideo() {
+      return request.resource.contentType.matches('video/.*')
+          && request.resource.size <= 25 * 1024 * 1024; // حد أقصى 25 ميجابايت
+    }
+
+    function isAudio() {
+      return request.resource.contentType.matches('audio/.*')
+          && request.resource.size <= 10 * 1024 * 1024; // حد أقصى 10 ميجابايت
+    }
+
+    function isPublicProfile() {
+      return resource == null || resource.metadata == null || (
+        resource.metadata['photoPrivacy'] != 'hidden' &&
+        resource.metadata['privacy'] != 'hidden' &&
+        resource.metadata['isPublic'] != 'false'
+      );
+    }
+
+    // --- 1. صور الملفات الشخصية والطلبات (profiles/{uid}/{fileId}) ---
+    match /profiles/{uid}/{fileId} {
+      allow read: if isPublicProfile()
+                  || (isSignedIn() && (request.auth.uid == uid || isAdmin()))
+                  || (isSignedIn() && resource != null && resource.metadata != null && resource.metadata['approvedViewer'] == request.auth.uid);
+      allow create, update: if isSignedIn()
+                            && (request.auth.uid == uid || uid.matches('^mm_.*') || isAdmin())
+                            && isImage();
+      allow delete: if isSignedIn() && (request.auth.uid == uid || isAdmin());
+    }
+
+    // --- 2. وسائط القصص والحالات (stories/{ownerId}/{storyId}) ---
+    match /stories/{ownerId}/{storyId} {
+      allow read: if true;
+      allow create, update: if isSignedIn()
+                            && (request.auth.uid == ownerId || ownerId.matches('^mm_.*') || isAdmin())
+                            && (isImage() || isVideo());
+      allow delete: if isSignedIn() && (request.auth.uid == ownerId || isAdmin());
+    }
+
+    // --- 3. وسائط المراسلات الهيكلية (chat/{conversationId}/{senderUid}/{fileId}) ---
+    match /chat/{conversationId}/{senderUid}/{fileId} {
+      allow read: if isChatParticipant(conversationId) || (isSignedIn() && request.auth.uid == senderUid);
+      allow create, update: if isSignedIn()
+                            && (request.auth.uid == senderUid || senderUid.matches('^mm_.*') || isAdmin())
+                            && (
+                              conversationId.matches('.*(^|_)' + request.auth.uid + '(_|$).*') ||
+                              request.auth.uid == senderUid ||
+                              senderUid.matches('^mm_.*')
+                            )
+                            && (isImage() || isAudio());
+      allow delete: if isSignedIn() && (
+                      request.auth.uid == senderUid ||
+                      isAdmin() ||
+                      isChatParticipant(conversationId)
+                    );
+    }
+
+    // --- مسار المراسلات المتوافق (chat/{conversationId}/{messageId}) ---
+    match /chat/{conversationId}/{messageId} {
+      allow read: if isChatParticipant(conversationId);
+      allow create: if isSignedIn()
+                    && (
+                      conversationId.matches('.*(^|_)' + request.auth.uid + '(_|$).*') ||
+                      (request.resource.metadata != null && request.resource.metadata['senderId'] == request.auth.uid)
+                    )
+                    && (isImage() || isAudio());
+      allow delete: if isSignedIn() && (
+                      isAdmin() ||
+                      (resource != null && resource.metadata != null && resource.metadata['senderId'] == request.auth.uid) ||
+                      conversationId.matches('.*(^|_)' + request.auth.uid + '(_|$).*')
+                    );
+    }
+
+    // --- 4. وسائط الإدارة والخطابات (admin/{uid}/{fileId}) ---
+    match /admin/{uid}/{fileId} {
+      allow read: if isAdmin() || (isSignedIn() && request.auth.uid == uid) || (resource != null && resource.metadata != null && resource.metadata['isPublic'] == 'true');
+      allow create, update: if isSignedIn()
+                            && (isAdmin() || request.auth.uid == uid || uid.matches('^mm_.*') || uid == 'admin')
+                            && isImage();
+      allow delete: if isSignedIn() && (isAdmin() || request.auth.uid == uid);
+    }
+
+    // --- إغلاق جميع المسارات الأخرى افتراضياً ---
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "خطابة مسيار",
+  "description": "منصة وتطبيق خطابة مسيار للزواج الشرعي والتعارف الجاد مع دليل الخطابات المعتمدات ونظام المراسلات والقصص الآمن.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
