@@ -11,48 +11,88 @@ import java.io.ByteArrayOutputStream
 
 object SupabaseStorageManager {
 
+    private fun calculateInSampleSize(outWidth: Int, outHeight: Int, maxDimension: Int): Int {
+        var sampleSize = 1
+        if (outHeight > maxDimension || outWidth > maxDimension) {
+            val halfHeight = outHeight / 2
+            val halfWidth = outWidth / 2
+            while ((halfHeight / sampleSize) >= maxDimension || (halfWidth / sampleSize) >= maxDimension) {
+                sampleSize *= 2
+            }
+        }
+        return sampleSize.coerceAtLeast(1)
+    }
+
     suspend fun compressImageToWebpBytes(
         context: Context,
         uri: Uri,
-        maxDimension: Int = 1200,
+        maxDimension: Int = 1080,
         quality: Int = 80
     ): ByteArray = withContext(Dispatchers.IO) {
-        val inputStream = context.contentResolver.openInputStream(uri)
+        // المرحلة الأولى: قراءة أبعاد الصورة فقط بدون تحميل البكسلات في الذاكرة
+        val boundsOptions = BitmapFactory.Options().apply {
+            inJustDecodeBounds = true
+        }
+        val boundsStream = context.contentResolver.openInputStream(uri)
             ?: throw IllegalArgumentException("Cannot open input stream for URI: $uri")
-        val originalBitmap = inputStream.use { BitmapFactory.decodeStream(it) }
+        boundsStream.use { BitmapFactory.decodeStream(it, null, boundsOptions) }
+
+        val rawWidth = boundsOptions.outWidth
+        val rawHeight = boundsOptions.outHeight
+        if (rawWidth <= 0 || rawHeight <= 0) {
+            throw IllegalArgumentException("Cannot decode image bounds from URI: $uri")
+        }
+
+        // المرحلة الثانية: حساب inSampleSize وفك الترميز بأقل استهلاك ممكن للذاكرة
+        val decodeOptions = BitmapFactory.Options().apply {
+            inSampleSize = calculateInSampleSize(rawWidth, rawHeight, maxDimension)
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val decodeStream = context.contentResolver.openInputStream(uri)
+            ?: throw IllegalArgumentException("Cannot open input stream for URI: $uri")
+        val originalBitmap = decodeStream.use { BitmapFactory.decodeStream(it, null, decodeOptions) }
             ?: throw IllegalArgumentException("Cannot decode bitmap from URI: $uri")
 
-        val width = originalBitmap.width
-        val height = originalBitmap.height
-        val scale = if (width > maxDimension || height > maxDimension) {
-            maxDimension.toFloat() / maxOf(width, height)
-        } else {
-            1.0f
+        var resizedBitmap: Bitmap? = null
+        try {
+            val width = originalBitmap.width
+            val height = originalBitmap.height
+            val scale = if (width > maxDimension || height > maxDimension) {
+                maxDimension.toFloat() / maxOf(width, height)
+            } else {
+                1.0f
+            }
+
+            val targetWidth = (width * scale).toInt().coerceAtLeast(1)
+            val targetHeight = (height * scale).toInt().coerceAtLeast(1)
+
+            val bitmapToCompress = if (targetWidth != width || targetHeight != height) {
+                Bitmap.createScaledBitmap(originalBitmap, targetWidth, targetHeight, true).also {
+                    resizedBitmap = it
+                }
+            } else {
+                originalBitmap
+            }
+
+            val outputStream = ByteArrayOutputStream()
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                bitmapToCompress.compress(Bitmap.CompressFormat.WEBP_LOSSY, quality, outputStream)
+            } else {
+                @Suppress("DEPRECATION")
+                bitmapToCompress.compress(Bitmap.CompressFormat.WEBP, quality, outputStream)
+            }
+
+            outputStream.toByteArray()
+        } finally {
+            resizedBitmap?.let {
+                if (it !== originalBitmap && !it.isRecycled) {
+                    it.recycle()
+                }
+            }
+            if (!originalBitmap.isRecycled) {
+                originalBitmap.recycle()
+            }
         }
-
-        val targetWidth = (width * scale).toInt().coerceAtLeast(1)
-        val targetHeight = (height * scale).toInt().coerceAtLeast(1)
-
-        val resizedBitmap = if (targetWidth != width || targetHeight != height) {
-            Bitmap.createScaledBitmap(originalBitmap, targetWidth, targetHeight, true)
-        } else {
-            originalBitmap
-        }
-
-        val outputStream = ByteArrayOutputStream()
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
-            resizedBitmap.compress(Bitmap.CompressFormat.WEBP_LOSSY, quality, outputStream)
-        } else {
-            @Suppress("DEPRECATION")
-            resizedBitmap.compress(Bitmap.CompressFormat.WEBP, quality, outputStream)
-        }
-
-        if (resizedBitmap != originalBitmap) {
-            resizedBitmap.recycle()
-        }
-        originalBitmap.recycle()
-
-        outputStream.toByteArray()
     }
 
     suspend fun uploadProfilePhoto(
@@ -150,7 +190,7 @@ object SupabaseStorageManager {
         fileId: String = "live_${System.currentTimeMillis()}_${java.util.UUID.randomUUID().toString().take(8)}"
     ): Result<UploadedMedia> = runCatching {
         val safeUid = uid.trim().replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "guest" }
-        val bytes = compressImageToWebpBytes(context, uri, maxDimension = 1200, quality = 80)
+        val bytes = compressImageToWebpBytes(context, uri, maxDimension = 1080, quality = 80)
         val path = "chats/$safeUid/$fileId.webp"
         val downloadUrl = SupabaseClient.uploadFile("media", path, bytes, "image/webp").getOrThrow()
         UploadedMedia(

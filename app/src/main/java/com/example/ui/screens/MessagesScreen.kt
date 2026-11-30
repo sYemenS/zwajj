@@ -61,6 +61,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.example.model.ChatConversation
 import com.example.model.ChatMessage
 import com.example.model.MarriageProfile
@@ -93,12 +96,15 @@ fun MessagesScreen(
     onOpenListingCard: (String) -> Unit,
     onRetrySync: () -> Unit = {}
 ) {
-    // تحديث تلقائي كل 5 ثوانٍ أثناء فتح شاشة المراسلات أو المحادثة الخاصة
-    LaunchedEffect(activeConversationId) {
-        onRetrySync()
-        while (true) {
-            delay(5000L)
+    // تحديث تلقائي كل 5 ثوانٍ فقط أثناء وجود الشاشة في المقدمة (STARTED) ويتوقف فوراً عند الخروج للخلفية
+    val lifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(lifecycleOwner, activeConversationId) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             onRetrySync()
+            while (true) {
+                delay(5000L)
+                onRetrySync()
+            }
         }
     }
 

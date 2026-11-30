@@ -760,27 +760,39 @@ object MediaManager {
         }
 
         var sampleSize = 1
-        while (boundsOptions.outWidth / sampleSize > maxDimension * 2 ||
-            boundsOptions.outHeight / sampleSize > maxDimension * 2
-        ) {
-            sampleSize *= 2
+        if (boundsOptions.outHeight > maxDimension || boundsOptions.outWidth > maxDimension) {
+            val halfHeight = boundsOptions.outHeight / 2
+            val halfWidth = boundsOptions.outWidth / 2
+            while ((halfHeight / sampleSize) >= maxDimension || (halfWidth / sampleSize) >= maxDimension) {
+                sampleSize *= 2
+            }
         }
 
         val decodeOptions = BitmapFactory.Options().apply {
-            inSampleSize = sampleSize
+            inSampleSize = sampleSize.coerceAtLeast(1)
             inPreferredConfig = Bitmap.Config.ARGB_8888
         }
         val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOptions)
             ?: error("تعذر فك تشفير الصورة المختارة")
 
-        val scaled = scaleDownBitmap(decoded, maxDimension)
+        var scaled: Bitmap? = null
         val outputStream = ByteArrayOutputStream()
-        val format = webpCompressFormat()
-        val compressedOk = scaled.compress(format, quality.coerceIn(50, 95), outputStream)
-        if (scaled !== decoded) {
-            scaled.recycle()
+        val compressedOk = try {
+            val targetBitmap = scaleDownBitmap(decoded, maxDimension).also {
+                scaled = it
+            }
+            val format = webpCompressFormat()
+            targetBitmap.compress(format, quality.coerceIn(50, 95), outputStream)
+        } finally {
+            scaled?.let {
+                if (it !== decoded && !it.isRecycled) {
+                    it.recycle()
+                }
+            }
+            if (!decoded.isRecycled) {
+                decoded.recycle()
+            }
         }
-        decoded.recycle()
 
         require(compressedOk) { "تعذر ضغط الصورة إلى صيغة WebP" }
         val resultBytes = outputStream.toByteArray()

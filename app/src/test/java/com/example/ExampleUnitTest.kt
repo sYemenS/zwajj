@@ -3,7 +3,7 @@ package com.example
 import android.content.Context
 import com.example.chat.ChatRepository
 import com.example.data.KhatabaRepository
-import com.example.data.LegacyMediaMigrationManager
+import com.example.media.LegacyMediaMigrationManager
 import com.example.interactions.SafeSubmitGuard
 import com.example.interactions.SubmitState
 import com.example.media.MediaManager

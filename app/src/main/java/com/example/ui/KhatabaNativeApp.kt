@@ -60,6 +60,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.ui.components.AddStoryDialog
 import com.example.ui.components.ExternalActions
@@ -213,13 +214,15 @@ fun KhatabaNativeApp(
         }
     }
 
-    LaunchedEffect(hasChatIdentity, quickGuestSession?.userId) {
+    LaunchedEffect(lifecycleOwner, hasChatIdentity, quickGuestSession?.userId) {
         if (hasChatIdentity) {
-            viewModel.repository.mergeConversationsAndMessages(persistToPrefs = false)
-            viewModel.repository.fetchChatStateFromServer()
-            while (true) {
-                delay(15000L)
+            lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                viewModel.repository.mergeConversationsAndMessages(persistToPrefs = false)
                 viewModel.repository.fetchChatStateFromServer()
+                while (true) {
+                    delay(15000L)
+                    viewModel.repository.fetchChatStateFromServer()
+                }
             }
         }
     }

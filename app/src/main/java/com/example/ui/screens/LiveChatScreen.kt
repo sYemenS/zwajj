@@ -78,6 +78,9 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.example.model.LIVE_CHAT_LINK_FORBIDDEN_MESSAGE
 import com.example.model.LiveChatMessage
 import com.example.model.containsForbiddenLiveChatLink
@@ -154,12 +157,15 @@ fun LiveChatScreen(
         }
     }
 
-    // تحديث تلقائي كل 5 ثوانٍ فقط أثناء فتح شاشة «دردشة مباشرة» لتقليل استهلاك البيانات
-    LaunchedEffect(Unit) {
-        onPollMessages()
-        while (true) {
-            delay(5000L)
+    // تحديث تلقائي كل 5 ثوانٍ فقط أثناء وجود الشاشة في المقدمة (STARTED) ويتوقف فوراً عند الخروج للخلفية
+    val lifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(lifecycleOwner) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             onPollMessages()
+            while (true) {
+                delay(5000L)
+                onPollMessages()
+            }
         }
     }
 

@@ -423,21 +423,32 @@ object LegacyMediaMigrationManager {
         }
     }
 
+    fun getMigratedSuccessIds(context: Context?): Set<String> {
+        if (context == null) return emptySet()
+        return runCatching {
+            prefs(context).all.keys
+                .filter { it.startsWith("migrated_") }
+                .map { it.removePrefix("migrated_") }
+                .toSet()
+        }.getOrDefault(emptySet())
+    }
+
     /**
      * تشغيل دورة ترحيل شاملة وآمنة في الخلفية لجميع السجلات القديمة دون إيقاف التطبيق.
      */
     suspend fun migrateBatchSafely(
-        context: Context,
+        context: Context?,
         profiles: List<MarriageProfile>,
         stories: List<StoryItem>,
         messages: List<ChatMessage>,
         currentMember: MemberAccount?,
         firestore: FirebaseFirestore?,
-        onProfileMigrated: suspend (MarriageProfile) -> Unit,
-        onStoryMigrated: suspend (StoryItem) -> Unit,
-        onMessageMigrated: suspend (ChatMessage) -> Unit,
-        onMemberMigrated: suspend (MemberAccount) -> Unit
+        onProfileMigrated: suspend (MarriageProfile) -> Unit = {},
+        onStoryMigrated: suspend (StoryItem) -> Unit = {},
+        onMessageMigrated: suspend (ChatMessage) -> Unit = {},
+        onMemberMigrated: suspend (MemberAccount) -> Unit = {}
     ) {
+        if (context == null) return
         if (!migrationMutex.tryLock()) return
         try {
             if (currentMember != null && MediaManager.isLegacyBase64DataUri(currentMember.avatarUrl)) {
