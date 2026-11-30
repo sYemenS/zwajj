@@ -142,4 +142,22 @@ object SupabaseStorageManager {
             sizeBytes = bytes.size.toLong()
         )
     }
+
+    suspend fun uploadLiveChatMedia(
+        context: Context,
+        uid: String,
+        uri: Uri,
+        fileId: String = "live_${System.currentTimeMillis()}_${java.util.UUID.randomUUID().toString().take(8)}"
+    ): Result<UploadedMedia> = runCatching {
+        val safeUid = uid.trim().replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "guest" }
+        val bytes = compressImageToWebpBytes(context, uri, maxDimension = 1200, quality = 80)
+        val path = "chats/$safeUid/$fileId.webp"
+        val downloadUrl = SupabaseClient.uploadFile("media", path, bytes, "image/webp").getOrThrow()
+        UploadedMedia(
+            downloadUrl = downloadUrl,
+            storagePath = "media/$path",
+            mimeType = "image/webp",
+            sizeBytes = bytes.size.toLong()
+        )
+    }
 }

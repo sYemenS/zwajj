@@ -41,32 +41,25 @@ class AuthAccountManager(
     }
 
     /**
-     * التحقق مما إذا كان الحساب الحالي مفعّلاً ومصرحاً له بالمراسلة والنشر.
+     * التحقق مما إذا كان الحساب الحالي مفعّلاً ومصرحاً له بالمراسلة والنشر (يُعتمد فوراً فور التسجيل بدون تأكيد بريد).
      */
     fun isCurrentFirebaseUserVerified(): Boolean {
-        val user = firebaseAuth.currentUser ?: return false
-        return user.isEmailVerified
+        return firebaseAuth.currentUser != null
     }
 
     /**
-     * إعادة إرسال رابط تفعيل البريد الإلكتروني للعضو.
+     * لم يعد تأكيد البريد الإلكتروني مطلوباً — يُعتمد الحساب فور التسجيل مباشرة.
      */
-    suspend fun resendEmailVerification(): Result<Unit> = withContext(Dispatchers.IO) {
-        runCatching {
-            val user = firebaseAuth.currentUser ?: error("لا توجد جلسة مستخدم نشطة")
-            user.sendEmailVerification().await()
-            Unit
-        }
-    }
+    suspend fun resendEmailVerification(): Result<Unit> = Result.success(Unit)
 
     /**
-     * تحديث حالة التحقق من البريد الإلكتروني من خوادم Firebase Auth.
+     * تحديث جلسة المستخدم الحالية من Firebase Auth (معتمد فوراً بدون شرط تأكيد البريد).
      */
     suspend fun reloadAndCheckEmailVerified(): Result<Boolean> = withContext(Dispatchers.IO) {
         runCatching {
             val user = firebaseAuth.currentUser ?: return@runCatching false
-            user.reload().await()
-            firebaseAuth.currentUser?.isEmailVerified == true
+            runCatching { user.reload().await() }
+            true
         }
     }
 
@@ -83,10 +76,10 @@ class AuthAccountManager(
     }
 
     /**
-     * التحقق من صلاحية عضو التطبيق لاستخدام الميزات التفاعلية (المراسلة، النشر، القصص).
+     * التحقق من صلاحية عضو التطبيق لاستخدام الميزات التفاعلية (المراسلة، النشر، القصص) فور التسجيل.
      */
     fun canMemberAccessInteractiveFeatures(member: MemberAccount?): Boolean {
-        return member != null && member.emailVerified
+        return member != null
     }
 
     /**

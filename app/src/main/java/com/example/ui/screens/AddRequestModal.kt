@@ -73,6 +73,8 @@ fun AddRequestModal(
     val publishState by viewModel.profilePublishState.collectAsState()
     val isPublishing = publishState is SubmitState.Loading
 
+    val isAdmin by viewModel.isAdminLoggedIn.collectAsState()
+
     var gender by remember(editingProfile) {
         mutableStateOf(if (editingProfile != null) (if (editingProfile.effectiveFemale) "female" else "male") else "female")
     }
@@ -81,16 +83,49 @@ fun AddRequestModal(
     var heightStr by remember(editingProfile) { mutableStateOf((editingProfile?.height ?: 164).toString()) }
     var weightStr by remember(editingProfile) { mutableStateOf((editingProfile?.weight ?: 62).toString()) }
     var marriageType by remember(editingProfile) { mutableStateOf(editingProfile?.marriageType ?: "زواج مسيار شرعي") }
-    var maritalStatus by remember(editingProfile) { mutableStateOf(editingProfile?.maritalStatus ?: "مطلق / مطلقة") }
+    var maritalStatus by remember(editingProfile) {
+        val raw = editingProfile?.maritalStatus.orEmpty()
+        val isFem = editingProfile?.effectiveFemale ?: true
+        val normalized = when {
+            raw.contains("أرمل") -> if (isFem) "أرملة" else "أرمل"
+            raw.contains("مطلق") -> if (isFem) "مطلقة" else "مطلق"
+            raw.contains("متزوج") && raw.contains("مسيار") -> "متزوج (يبحث عن مسيار)"
+            raw.contains("متزوج") -> "متزوج"
+            raw.contains("عزب") || raw.contains("أعزب") -> if (isFem) "عزباء" else "أعزب"
+            else -> if (isFem) "عزباء" else "أعزب"
+        }
+        mutableStateOf(normalized)
+    }
     var selectedCountry by remember(editingProfile) { mutableStateOf(editingProfile?.country ?: "السعودية") }
     var selectedRegion by remember(editingProfile) { mutableStateOf(editingProfile?.region ?: "الرياض") }
     var bio by remember(editingProfile) { mutableStateOf(editingProfile?.bio ?: "") }
     var photoBase64 by remember(editingProfile) { mutableStateOf(editingProfile?.photoUrl ?: "") }
     var photoPrivacy by remember(editingProfile) { mutableStateOf(editingProfile?.photoPrivacy ?: "public") }
-    var whatsappCode by remember(editingProfile) {
-        mutableStateOf(editingProfile?.whatsappCode ?: getCountryDialCode(selectedCountry))
+
+    val initialDialAndNum = remember(editingProfile) {
+        val fallbackCode = editingProfile?.whatsappCode?.takeIf { it.isNotBlank() }
+            ?: getCountryDialCode(editingProfile?.country ?: "السعودية")
+        val rawNum = editingProfile?.whatsappNumber?.trim().orEmpty()
+        val digitsOnly = rawNum.filter { it.isDigit() }
+        val matchedCountry = ARAB_COUNTRIES_19.firstOrNull { c ->
+            val cd = c.dialCode.filter { it.isDigit() }
+            cd.isNotBlank() && digitsOnly.startsWith(cd) && digitsOnly.length > cd.length + 5
+        }
+        if (matchedCountry != null) {
+            val cd = matchedCountry.dialCode.filter { it.isDigit() }
+            matchedCountry.dialCode to digitsOnly.removePrefix(cd)
+        } else {
+            val cleanCodeDigits = fallbackCode.filter { it.isDigit() }
+            val stripped = if (cleanCodeDigits.isNotBlank() && digitsOnly.startsWith(cleanCodeDigits) && digitsOnly.length > cleanCodeDigits.length + 5) {
+                digitsOnly.removePrefix(cleanCodeDigits)
+            } else {
+                digitsOnly
+            }
+            fallbackCode to stripped
+        }
     }
-    var whatsappNumber by remember(editingProfile) { mutableStateOf(editingProfile?.whatsappNumber ?: "") }
+    var whatsappCode by remember(editingProfile) { mutableStateOf(initialDialAndNum.first) }
+    var whatsappNumber by remember(editingProfile) { mutableStateOf(initialDialAndNum.second) }
     var chatOnly by remember(editingProfile) { mutableStateOf(editingProfile?.chatOnly ?: false) }
     var isCompressingPhoto by remember { mutableStateOf(false) }
     var photoErrorText by remember { mutableStateOf<String?>(null) }
@@ -117,9 +152,9 @@ fun AddRequestModal(
     }
 
     val maritalOptions = if (gender == "female") {
-        listOf("مطلق / مطلقة", "عزباء / أعزب", "أرمل / أرملة")
+        listOf("عزباء", "مطلقة", "أرملة")
     } else {
-        listOf("أعزب / عزباء", "متزوج (يبحث عن مسيار)", "مطلق / مطلقة", "أرمل / أرملة", "متزوج")
+        listOf("أعزب", "مطلق", "أرمل", "متزوج", "متزوج (يبحث عن مسيار)")
     }
 
     val marriageTypes = listOf("زواج مسيار شرعي", "زواج معلن", "مسيار أو معلن", "زواج مسيار")
@@ -176,8 +211,11 @@ fun AddRequestModal(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = if (activeMatchmaker != null) "نشر موثق بإشراف: ${activeMatchmaker.displayName} 👑"
-                        else "الحقول مقسمة بوضوح لتسهيل إدخال بيانات الطلب",
+                        text = when {
+                            isAdmin && editingProfile != null -> "🛡️ وضع الإدارة الشامل — تعديل وحفظ مباشر في Supabase"
+                            activeMatchmaker != null -> "نشر موثق بإشراف: ${activeMatchmaker.displayName} 👑"
+                            else -> "يُحفظ الطلب ويظهر للجميع فور النشر مباشرة"
+                        },
                         fontFamily = TajawalFontFamily,
                         color = KhatabaColors.SoftGold,
                         fontSize = 11.5.sp
@@ -277,8 +315,8 @@ fun AddRequestModal(
                             .border(1.dp, if (isFem) Color.White.copy(alpha = 0.7f) else Color.White.copy(alpha = 0.12f), RoundedCornerShape(14.dp))
                             .clickable {
                                 gender = "female"
-                                if (maritalStatus !in listOf("مطلق / مطلقة", "عزباء / أعزب", "أرمل / أرملة")) {
-                                    maritalStatus = "مطلق / مطلقة"
+                                if (maritalStatus !in listOf("عزباء", "مطلقة", "أرملة")) {
+                                    maritalStatus = "عزباء"
                                 }
                             }
                             .padding(vertical = 10.dp),
@@ -298,7 +336,9 @@ fun AddRequestModal(
                             .border(1.dp, if (!isFem) Color.White.copy(alpha = 0.7f) else Color.White.copy(alpha = 0.12f), RoundedCornerShape(14.dp))
                             .clickable {
                                 gender = "male"
-                                maritalStatus = "أعزب / عزباء"
+                                if (maritalStatus !in listOf("أعزب", "مطلق", "أرمل", "متزوج", "متزوج (يبحث عن مسيار)")) {
+                                    maritalStatus = "أعزب"
+                                }
                             }
                             .padding(vertical = 10.dp),
                         contentAlignment = Alignment.Center
@@ -544,19 +584,23 @@ fun AddRequestModal(
                     Spacer(modifier = Modifier.height(10.dp))
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         ProfilePhotoView(
                             avatarUrl = photoBase64,
                             contentDescription = "معاينة الصورة",
                             modifier = Modifier
-                                .size(64.dp)
-                                .clip(RoundedCornerShape(14.dp))
-                                .border(1.2.dp, KhatabaColors.SoftGold, RoundedCornerShape(14.dp))
+                                .size(92.dp)
+                                .clip(RoundedCornerShape(16.dp))
+                                .border(1.4.dp, KhatabaColors.SoftGold, RoundedCornerShape(16.dp))
+                                .clickable(enabled = !isCompressingPhoto) {
+                                    photoPickerLauncher.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                    )
+                                }
                         )
-                        Column(modifier = Modifier.weight(1f)) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text("ظهور الصورة:", fontFamily = CairoFontFamily, color = KhatabaColors.SoftGold, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
-                            Spacer(modifier = Modifier.height(4.dp))
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 SelectablePill(
                                     text = "🌐 عامة",
@@ -564,20 +608,34 @@ fun AddRequestModal(
                                     onClick = { photoPrivacy = "public" }
                                 )
                                 SelectablePill(
-                                    text = "🔒 محمية للجادين",
+                                    text = "🔒 محمية",
                                     selected = photoPrivacy == "hidden",
                                     onClick = { photoPrivacy = "hidden" }
                                 )
                             }
+                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                Text(
+                                    text = "📷 استبدال الصورة",
+                                    fontFamily = CairoFontFamily,
+                                    color = Color(0xFF38BDF8),
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.clickable(enabled = !isCompressingPhoto) {
+                                        photoPickerLauncher.launch(
+                                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                        )
+                                    }
+                                )
+                                Text(
+                                    text = "🗑️ حذف",
+                                    fontFamily = CairoFontFamily,
+                                    color = Color(0xFFEF4444),
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.clickable { photoBase64 = "" }
+                                )
+                            }
                         }
-                        Text(
-                            text = "حذف",
-                            fontFamily = CairoFontFamily,
-                            color = Color(0xFFEF4444),
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.clickable { photoBase64 = "" }
-                        )
                     }
                 }
             }

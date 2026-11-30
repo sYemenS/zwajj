@@ -76,7 +76,6 @@ fun AccountPortalScreen(
     val allMatchmakers by viewModel.matchmakers.collectAsState()
     val favoriteIds by viewModel.favoriteIds.collectAsState()
     val requestedPortalTab by viewModel.requestedPortalTab.collectAsState()
-    val pendingVerificationEmail by viewModel.pendingVerificationEmail.collectAsState()
     val scope = rememberCoroutineScope()
 
     var selectedPortalTab by remember {
@@ -111,9 +110,8 @@ fun AccountPortalScreen(
     }
 
     val migrationMsg by viewModel.migrationResultDialogMessage.collectAsState()
-    val isMigrating by viewModel.isMigratingToSupabase.collectAsState()
 
-    if (migrationMsg != null) {
+    if (migrationMsg != null && isAdmin) {
         AlertDialog(
             onDismissRequest = { viewModel.dismissMigrationDialog() },
             title = { Text("📊 نتيجة ترحيل البيانات", fontFamily = CairoFontFamily, fontWeight = FontWeight.Bold) },
@@ -139,37 +137,6 @@ fun AccountPortalScreen(
             .verticalScroll(rememberScrollState())
             .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp)
     ) {
-        // زر ترحيل مؤقت في أعلى شاشة حسابي بدون اشتراط تسجيل دخول الإدارة
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(bottom = 12.dp)
-                .clip(RoundedCornerShape(14.dp))
-                .background(KhatabaColors.RoyalGold)
-                .clickable(enabled = !isMigrating) {
-                    viewModel.migrateFirestoreDataToSupabase()
-                }
-                .testTag("temp_migrate_firestore_to_supabase_button")
-                .padding(vertical = 12.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                if (isMigrating) {
-                    CircularProgressIndicator(modifier = Modifier.size(18.dp), color = Color(0xFF1A0E2E), strokeWidth = 2.dp)
-                }
-                Text(
-                    text = if (isMigrating) "جاري ترحيل البيانات إلى Supabase..." else "🔄 ترحيل البيانات من Firestore إلى Supabase",
-                    color = Color(0xFF1A0E2E),
-                    fontFamily = CairoFontFamily,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.ExtraBold
-                )
-            }
-        }
-
         // شريط التبديل الأنيق بين حساب الأعضاء وبوابة الخطابات وبوابة الإدارة الشاملة
         Row(
             modifier = Modifier
@@ -357,113 +324,6 @@ fun AccountPortalScreen(
             confirmButton = {},
             dismissButton = {
                 TextButton(onClick = { showAdminLoginDialog = false }) {
-                    Text("إغلاق", fontFamily = CairoFontFamily, color = Color(0xFFCBD5E1), fontWeight = FontWeight.Bold)
-                }
-            }
-        )
-    }
-
-    if (pendingVerificationEmail != null) {
-        AlertDialog(
-            onDismissRequest = { viewModel.repository.dismissEmailVerificationModal() },
-            containerColor = Color(0xFF170B2C),
-            title = {
-                Text(
-                    text = "📧 تفعيل الحساب عبر البريد الإلكتروني",
-                    fontFamily = CairoFontFamily,
-                    color = KhatabaColors.SoftGold,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold
-                )
-            },
-            text = {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text(
-                        text = "أرسلنا رابط التأكيد إلى بريدك الإلكتروني. يرجى فحص صندوق الوارد أو الرسائل غير المرغوب فيها والضغط على الرابط لتفعيل الحساب.",
-                        fontFamily = TajawalFontFamily,
-                        color = Color.White,
-                        fontSize = 13.sp,
-                        lineHeight = 20.sp
-                    )
-                    Text(
-                        text = "البريد المرسل إليه: $pendingVerificationEmail",
-                        fontFamily = CairoFontFamily,
-                        color = Color(0xFF38BDF8),
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-
-                    Spacer(modifier = Modifier.height(4.dp))
-
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(44.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(Color(0xFF241342))
-                            .border(1.dp, KhatabaColors.MagicPurple, RoundedCornerShape(14.dp))
-                            .clickable {
-                                scope.launch {
-                                    val res = viewModel.repository.resendEmailVerificationLink()
-                                    res.onSuccess {
-                                        viewModel.showToast("تم إعادة إرسال رابط التأكيد إلى بريدك الإلكتروني بنجاح 📧")
-                                    }.onFailure { err ->
-                                        viewModel.showToast(err.message ?: "تعذر إعادة إرسال الرابط")
-                                    }
-                                }
-                            }
-                            .testTag("resend_verification_email_button"),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = "🔄 إعادة إرسال رابط التأكيد",
-                            fontFamily = CairoFontFamily,
-                            color = Color.White,
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            textAlign = TextAlign.Center
-                        )
-                    }
-
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(46.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(KhatabaColors.WhatsappGreen)
-                            .clickable {
-                                scope.launch {
-                                    val res = viewModel.repository.checkEmailVerifiedNow()
-                                    res.onSuccess { verifiedMember ->
-                                        viewModel.showToast("تم تفعيل حسابك بنجاح! مرحباً بك ${verifiedMember.name} ✨")
-                                        viewModel.selectBottomTab(BottomNavTab.OFFERS)
-                                    }.onFailure { err ->
-                                        viewModel.showToast(
-                                            err.message ?: "لم يتم تفعيل البريد بعد، يرجى الضغط على الرابط أولاً"
-                                        )
-                                    }
-                                }
-                            }
-                            .testTag("check_email_verified_now_button"),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = "✅ لقد ضغطت على الرابط، تحقق الآن",
-                            fontFamily = CairoFontFamily,
-                            color = Color.White,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Bold,
-                            textAlign = TextAlign.Center
-                        )
-                    }
-                }
-            },
-            confirmButton = {},
-            dismissButton = {
-                TextButton(onClick = { viewModel.repository.dismissEmailVerificationModal() }) {
                     Text("إغلاق", fontFamily = CairoFontFamily, color = Color(0xFFCBD5E1), fontWeight = FontWeight.Bold)
                 }
             }
@@ -813,8 +673,9 @@ private fun MemberAuthSection(
                                                 country = selectedCountry,
                                                 region = selectedRegion
                                             )
-                                            res.onSuccess { sentEmail ->
-                                                viewModel.showToast("تم إرسال رابط التفعيل إلى $sentEmail — يرجى تأكيد بريدك للدخول 📧")
+                                            res.onSuccess { memberName ->
+                                                viewModel.showToast("مرحباً بك $memberName! تم إنشاء حسابك وتسجيل دخولك فوراً ✨")
+                                                viewModel.selectBottomTab(BottomNavTab.OFFERS)
                                             }.onFailure { err ->
                                                 inlineErrorMsg = err.message ?: "تعذر إنشاء الحساب، يرجى التحقق من البيانات والمحاولة مجدداً."
                                                 viewModel.showToast(inlineErrorMsg!!)
@@ -833,10 +694,8 @@ private fun MemberAuthSection(
                                                 viewModel.showToast("مرحباً بعودتك ${it.name} ✨")
                                                 viewModel.selectBottomTab(BottomNavTab.OFFERS)
                                             }.onFailure { err ->
-                                                if (err !is EmailNotVerifiedException) {
-                                                    inlineErrorMsg = err.message ?: "بيانات الدخول غير صحيحة أو الحساب غير موجود."
-                                                    viewModel.showToast(inlineErrorMsg!!)
-                                                }
+                                                inlineErrorMsg = err.message ?: "بيانات الدخول غير صحيحة أو الحساب غير موجود."
+                                                viewModel.showToast(inlineErrorMsg!!)
                                             }
                                         }
                                     }
@@ -867,7 +726,7 @@ private fun MemberAuthSection(
                         }
                     } else {
                         Text(
-                            text = if (isRegisterMode) "إنشاء الحساب وإرسال رابط التفعيل"
+                            text = if (isRegisterMode) "إنشاء الحساب والدخول فوراً"
                             else "تسجيل الدخول بالبريد الإلكتروني",
                             fontFamily = CairoFontFamily,
                             color = Color.White,
@@ -1357,9 +1216,9 @@ private fun MemberDashboardSection(
                     ) {
                         SettingsActionRow(
                             icon = "✅",
-                            title = "حالة توثيق البريد الإلكتروني",
-                            subtitle = "${member.email} • حساب موثق ومفعّل",
-                            actionLabel = "موثق ✓",
+                            title = "حالة الحساب",
+                            subtitle = "${member.email} • حساب نشط ومفعّل",
+                            actionLabel = "مفعّل ✓",
                             onClick = {}
                         )
                         HorizontalDivider(

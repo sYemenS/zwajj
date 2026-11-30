@@ -133,6 +133,17 @@ object MediaManager {
         storageBackend = SupabaseStorageBackend
     }
 
+    fun buildPublicUrlFromStoragePath(storagePath: String?): String {
+        val clean = storagePath?.trim()?.removePrefix("/").orEmpty()
+        if (clean.isBlank()) return ""
+        if (clean.startsWith("https://", ignoreCase = true) || clean.startsWith("http://", ignoreCase = true)) {
+            return clean
+        }
+        val (bucket, objectPath) = SupabaseStorageBackend.resolveBucketAndObjectPath(clean)
+        if (objectPath.isBlank()) return ""
+        return "$STORAGE_BUCKET_URL/$bucket/$objectPath"
+    }
+
     fun isValidHttpsDownloadUrl(url: String?): Boolean {
         if (url.isNullOrBlank()) return false
         val trimmed = url.trim()

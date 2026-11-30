@@ -75,9 +75,21 @@ data class MarriageProfile(
             if (lower.startsWith("data:image/svg+xml")) continue
             if (lower.contains("images.unsplash.com")) continue
             if (lower.contains("saudi_woman_")) continue
-            if (lower.startsWith("https://") || lower.startsWith("http://") || lower.startsWith("data:image/")) {
-                return trimmed
+            when {
+                lower.startsWith("https://") || lower.startsWith("http://") || lower.startsWith("data:image/") -> return trimmed
+                trimmed.startsWith("/9j/") -> return "data:image/jpeg;base64,$trimmed"
+                trimmed.startsWith("iVBOR") -> return "data:image/png;base64,$trimmed"
+                trimmed.startsWith("UklGR") -> return "data:image/webp;base64,$trimmed"
+                trimmed.contains("/") -> {
+                    val resolved = com.example.media.MediaManager.buildPublicUrlFromStoragePath(trimmed)
+                    if (resolved.isNotBlank()) return resolved
+                }
             }
+        }
+        val cleanStorage = storagePath.trim()
+        if (cleanStorage.isNotBlank()) {
+            val resolved = com.example.media.MediaManager.buildPublicUrlFromStoragePath(cleanStorage)
+            if (resolved.isNotBlank()) return resolved
         }
         return ""
     }
@@ -171,13 +183,14 @@ data class MarriageProfile(
 }
 
 val compareProfilesByTrendAndPhoto = Comparator<MarriageProfile> { a, b ->
-    val aPhoto = a.isPublicRealPhoto
-    val bPhoto = b.isPublicRealPhoto
-    if (aPhoto != bPhoto) {
-        if (aPhoto) -1 else 1
+    val aTime = parseIsoToMillis(a.updatedAt).takeIf { it > 0L } ?: parseIsoToMillis(a.createdAt)
+    val bTime = parseIsoToMillis(b.updatedAt).takeIf { it > 0L } ?: parseIsoToMillis(b.createdAt)
+    val timeCompare = bTime.compareTo(aTime)
+    if (timeCompare != 0) {
+        timeCompare
     } else {
-        val timeCompare = b.updatedAt.ifBlank { b.createdAt }.compareTo(a.updatedAt.ifBlank { a.createdAt })
-        if (timeCompare != 0) timeCompare else b.id.compareTo(a.id)
+        val strCompare = b.updatedAt.ifBlank { b.createdAt }.compareTo(a.updatedAt.ifBlank { a.createdAt })
+        if (strCompare != 0) strCompare else b.id.compareTo(a.id)
     }
 }
 
@@ -236,7 +249,7 @@ data class MemberAccount(
     val region: String = "الرياض",
     val avatarUrl: String = "",
     val avatarStoragePath: String = "",
-    val emailVerified: Boolean = false,
+    val emailVerified: Boolean = true,
     val createdAt: String = "2026-01-01T00:00:00.000Z",
     val updatedAt: String = "2026-01-01T00:00:00.000Z"
 ) {

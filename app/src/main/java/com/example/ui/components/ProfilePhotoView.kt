@@ -34,11 +34,26 @@ fun ProfilePhotoView(
     modifier: Modifier = Modifier,
     contentScale: ContentScale = ContentScale.Crop
 ) {
-    val cleanUrl = avatarUrl.trim()
+    val rawTrimmed = avatarUrl.trim()
+    if (rawTrimmed.isBlank()) return
+
+    val cleanUrl = remember(rawTrimmed) {
+        when {
+            rawTrimmed.startsWith("data:image/", ignoreCase = true) -> rawTrimmed
+            rawTrimmed.startsWith("https://", ignoreCase = true) ||
+                rawTrimmed.startsWith("http://", ignoreCase = true) ||
+                rawTrimmed.startsWith("content://", ignoreCase = true) ||
+                rawTrimmed.startsWith("file://", ignoreCase = true) -> rawTrimmed
+            rawTrimmed.startsWith("/9j/") -> "data:image/jpeg;base64,$rawTrimmed"
+            rawTrimmed.startsWith("iVBOR") -> "data:image/png;base64,$rawTrimmed"
+            rawTrimmed.startsWith("UklGR") -> "data:image/webp;base64,$rawTrimmed"
+            rawTrimmed.contains("/") -> com.example.media.MediaManager.buildPublicUrlFromStoragePath(rawTrimmed)
+            else -> rawTrimmed
+        }
+    }
     if (cleanUrl.isBlank()) return
 
-    if (cleanUrl.startsWith("data:image/")) {
-        // فك التشفير الانتقالي فقط للسجلات القديمة التي لم تكتمل هجرتها بعد
+    if (cleanUrl.startsWith("data:image/", ignoreCase = true)) {
         val decodedBitmap = remember(cleanUrl) {
             ImageUtils.decodeDataUriToImageBitmap(cleanUrl)
         }
@@ -51,15 +66,20 @@ fun ProfilePhotoView(
             )
         }
     } else if (
-        cleanUrl.startsWith("https://") ||
-            cleanUrl.startsWith("http://") ||
-            cleanUrl.startsWith("content://") ||
-            cleanUrl.startsWith("file://")
+        cleanUrl.startsWith("https://", ignoreCase = true) ||
+            cleanUrl.startsWith("http://", ignoreCase = true) ||
+            cleanUrl.startsWith("content://", ignoreCase = true) ||
+            cleanUrl.startsWith("file://", ignoreCase = true)
     ) {
         val context = LocalContext.current
         val imageRequest = remember(cleanUrl, context) {
             ImageRequest.Builder(context)
                 .data(cleanUrl)
+                .apply {
+                    if (cleanUrl.contains(".supabase.co/storage/", ignoreCase = true)) {
+                        addHeader("apikey", com.example.supabase.SupabaseClient.supabaseAnonKey)
+                    }
+                }
                 .crossfade(true)
                 .memoryCachePolicy(CachePolicy.ENABLED)
                 .diskCachePolicy(CachePolicy.ENABLED)

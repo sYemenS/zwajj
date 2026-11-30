@@ -1,5 +1,8 @@
 package com.example.ui.screens
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -11,14 +14,18 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -52,6 +59,7 @@ import com.example.model.MarriageProfile
 import com.example.model.MatchmakerAccount
 import com.example.model.StoryItem
 import com.example.ui.KhatabaViewModel
+import com.example.ui.components.ProfilePhotoView
 import com.example.ui.theme.CairoFontFamily
 import com.example.ui.theme.KhatabaColors
 import com.example.ui.theme.TajawalFontFamily
@@ -529,23 +537,37 @@ private fun AdminOverviewAndSettingsTab(
 
     Spacer(modifier = Modifier.height(8.dp))
 
+    val isMigrating by viewModel.isMigratingToSupabase.collectAsState()
+
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(42.dp)
+            .height(44.dp)
             .clip(RoundedCornerShape(12.dp))
             .background(KhatabaColors.RoyalGold)
-            .clickable { viewModel.migrateFirestoreDataToSupabase() }
+            .clickable(enabled = !isMigrating) { viewModel.migrateFirestoreDataToSupabase() }
             .testTag("admin_migrate_firestore_button"),
         contentAlignment = Alignment.Center
     ) {
-        Text(
-            text = "🔄 ترحيل البيانات من Firestore إلى Supabase",
-            color = Color(0xFF1A0E2E),
-            fontFamily = CairoFontFamily,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.ExtraBold
-        )
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (isMigrating) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(16.dp),
+                    color = Color(0xFF1A0E2E),
+                    strokeWidth = 2.dp
+                )
+            }
+            Text(
+                text = if (isMigrating) "جاري ترحيل البيانات إلى Supabase..." else "🔄 ترحيل البيانات من Firestore إلى Supabase",
+                color = Color(0xFF1A0E2E),
+                fontFamily = CairoFontFamily,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.ExtraBold
+            )
+        }
     }
 
     Spacer(modifier = Modifier.height(16.dp))
@@ -664,6 +686,19 @@ private fun AdminProfilesTab(
 ) {
     var searchQuery by remember { mutableStateOf("") }
     var filterMode by remember { mutableStateOf("all") }
+    var visibleLimit by remember(searchQuery, filterMode) { mutableStateOf(30) }
+    var pendingPhotoTargetProfile by remember { mutableStateOf<MarriageProfile?>(null) }
+    val updatingPhotoProfileId by viewModel.updatingPhotoProfileId.collectAsState()
+
+    val adminPhotoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        val target = pendingPhotoTargetProfile
+        pendingPhotoTargetProfile = null
+        if (uri != null && target != null) {
+            viewModel.replaceProfilePhotoDirect(target, uri)
+        }
+    }
 
     val filtered = remember(allProfiles, searchQuery, filterMode) {
         val q = searchQuery.trim()
@@ -683,6 +718,7 @@ private fun AdminProfilesTab(
             modeOk && qOk
         }
     }
+    val displayed = remember(filtered, visibleLimit) { filtered.take(visibleLimit) }
 
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -746,7 +782,9 @@ private fun AdminProfilesTab(
     if (filtered.isEmpty()) {
         AdminEmptyState("لا توجد عروض مطابقة للفلتر الحالي")
     } else {
-        for (p in filtered) {
+        for (p in displayed) {
+            val isUpdatingThisPhoto = updatingPhotoProfileId == p.id
+            val avatarUrl = p.getSafeAvatarUrl()
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -758,19 +796,63 @@ private fun AdminProfilesTab(
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = "#${p.id} • ${p.name} (${p.country} - ${p.region})",
-                        color = Color.White,
-                        fontFamily = CairoFontFamily,
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
+                    // معاينة مصغرة لصورة الطلب (اضغط عليها لتغيير الصورة مباشرة)
+                    Box(
+                        modifier = Modifier
+                            .size(54.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0xFF1A0D33))
+                            .border(1.dp, KhatabaColors.SoftGold.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
+                            .clickable(enabled = !isUpdatingThisPhoto) {
+                                pendingPhotoTargetProfile = p
+                                adminPhotoPicker.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                )
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (isUpdatingThisPhoto) {
+                            CircularProgressIndicator(
+                                color = KhatabaColors.SoftGold,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        } else if (avatarUrl.isNotBlank()) {
+                            ProfilePhotoView(
+                                avatarUrl = avatarUrl,
+                                contentDescription = p.name,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            Text(
+                                text = if (p.effectiveFemale) "👰‍♀️" else "🤵‍♂️",
+                                fontSize = 22.sp
+                            )
+                        }
+                    }
+
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "#${p.id} • ${p.name}",
+                            color = Color.White,
+                            fontFamily = CairoFontFamily,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "${p.country} - ${p.region} • ${p.age} سنة • ${p.maritalStatus}",
+                            color = Color(0xFFBBAED3),
+                            fontFamily = TajawalFontFamily,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                     Text(
                         text = if (p.isVerified) "✓ موثق" else "معلق",
                         color = if (p.isVerified) Color(0xFF38BDF8) else KhatabaColors.SoftGold,
@@ -785,22 +867,43 @@ private fun AdminProfilesTab(
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     AdminChipAction(
-                        text = if (p.isVerified) "إلغاء التوثيق" else "✓ توثيق",
-                        color = Color(0xFF10B981)
-                    ) { viewModel.toggleProfileVerification(p) }
+                        text = if (isUpdatingThisPhoto) "⏳ جاري الرفع..." else "📷 تغيير الصورة",
+                        color = Color(0xFF0EA5E9)
+                    ) {
+                        if (!isUpdatingThisPhoto) {
+                            pendingPhotoTargetProfile = p
+                            adminPhotoPicker.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        }
+                    }
+                    AdminChipAction("✏️ تعديل كامل", Color(0xFF38BDF8)) {
+                        viewModel.openAddRequestModal(p)
+                    }
                     AdminChipAction(
                         text = if (p.photoPrivacy == "hidden") "🖼️ إظهار الصورة" else "🔒 تمويه الصورة",
                         color = Color(0xFFF59E0B)
                     ) { viewModel.toggleProfilePhotoPrivacy(p) }
+                    if (avatarUrl.isNotBlank()) {
+                        AdminChipAction("🚫 إزالة الصورة", Color(0xFF94A3B8)) {
+                            onRequestConfirm(
+                                "إزالة صورة العرض",
+                                "هل تريد إزالة الصورة الشخصية من العرض #${p.id} (${p.name})؟"
+                            ) {
+                                viewModel.removeProfilePhotoDirect(p)
+                            }
+                        }
+                    }
+                    AdminChipAction(
+                        text = if (p.isVerified) "إلغاء التوثيق" else "✓ توثيق",
+                        color = Color(0xFF10B981)
+                    ) { viewModel.toggleProfileVerification(p) }
                     AdminChipAction(
                         text = if (p.chatOnly) "📱 فتح واتساب" else "💬 شات فقط",
                         color = Color(0xFFC084FC)
                     ) { viewModel.toggleProfileChatOnly(p) }
-                    AdminChipAction("👁️ فتح", Color(0xFF94A3B8)) {
+                    AdminChipAction("👁️ فتح", Color(0xFFCBD5E1)) {
                         viewModel.openProfileSpotlight(p)
-                    }
-                    AdminChipAction("✏️ تعديل", Color(0xFF38BDF8)) {
-                        viewModel.openAddRequestModal(p)
                     }
                     AdminChipAction("🗑️ حذف", Color(0xFFEF4444)) {
                         onRequestConfirm(
@@ -811,6 +914,29 @@ private fun AdminProfilesTab(
                         }
                     }
                 }
+            }
+        }
+
+        if (filtered.size > visibleLimit) {
+            Spacer(modifier = Modifier.height(10.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(42.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(KhatabaColors.MagicPurple.copy(alpha = 0.25f))
+                    .border(1.dp, KhatabaColors.SoftGold.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                    .clickable { visibleLimit += 30 }
+                    .testTag("admin_load_more_profiles_button"),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "عرض المزيد (${displayed.size} من ${filtered.size})",
+                    color = KhatabaColors.SoftGold,
+                    fontFamily = CairoFontFamily,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold
+                )
             }
         }
     }
@@ -1024,6 +1150,7 @@ private fun AdminStoriesTab(
         AdminEmptyState("لا توجد قصص أو حالات منشورة حالياً")
     } else {
         for (s in allStories) {
+            val mediaPreview = s.resolvedPhotoUrl()
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1032,13 +1159,22 @@ private fun AdminStoriesTab(
                     .background(Color(0xFF241342))
                     .border(0.8.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(14.dp))
                     .padding(12.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                if (mediaPreview.isNotBlank()) {
+                    ProfilePhotoView(
+                        avatarUrl = mediaPreview,
+                        contentDescription = s.authorName,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .border(1.dp, KhatabaColors.SoftGold.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
+                    )
+                }
                 Column(modifier = Modifier.weight(1f)) {
-                    val hasMedia = s.mediaUrl.ifBlank { s.photoUrl }.isNotBlank()
                     Text(
-                        text = "${s.authorName.ifBlank { "عضو" }} • ${if (hasMedia) "📷 صورة" else "📝 نص"}",
+                        text = "${s.authorName.ifBlank { "عضو" }} • ${if (mediaPreview.isNotBlank()) "📷 صورة" else "📝 نص"}",
                         color = Color.White,
                         fontFamily = CairoFontFamily,
                         fontSize = 12.5.sp,

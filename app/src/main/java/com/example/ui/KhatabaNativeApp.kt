@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
@@ -67,10 +68,12 @@ import com.example.ui.components.FloatingBottomBar
 import com.example.ui.components.MagicHeader
 import com.example.ui.components.NotificationsCenterDialog
 import com.example.ui.components.ProfileMagicCard
+import com.example.ui.components.QuickLoginDialog
 import com.example.ui.components.StoriesStripSection
 import com.example.ui.components.StoryViewerDialog
 import com.example.ui.screens.AccountPortalScreen
 import com.example.ui.screens.AddRequestModal
+import com.example.ui.screens.LiveChatScreen
 import com.example.ui.screens.MatchmakersDirectoryScreen
 import com.example.ui.screens.MessagesScreen
 import com.example.ui.screens.ProfileSpotlightScreen
@@ -127,9 +130,33 @@ fun KhatabaNativeApp(
     val currentMember by viewModel.currentMember.collectAsState()
     val currentMatchmaker by viewModel.currentMatchmaker.collectAsState()
     val isAdmin by viewModel.isAdminLoggedIn.collectAsState()
+    val updatingPhotoProfileId by viewModel.updatingPhotoProfileId.collectAsState()
     val platformSettings by viewModel.platformSettings.collectAsState()
     val toastMessage by viewModel.toastMessage.collectAsState()
     val shouldShowStoreReviewPrompt by viewModel.shouldShowStoreReviewPrompt.collectAsState()
+
+    val liveChatMessages by viewModel.liveChatMessages.collectAsState()
+    val quickGuestSession by viewModel.quickGuestSession.collectAsState()
+    val showQuickLoginDialog by viewModel.showQuickLoginDialog.collectAsState()
+    val isQuickLoginSubmitting by viewModel.isQuickLoginSubmitting.collectAsState()
+    val isLiveChatLoading by viewModel.isLiveChatLoading.collectAsState()
+    val isLiveChatSending by viewModel.isLiveChatSending.collectAsState()
+    val liveChatError by viewModel.liveChatError.collectAsState()
+    val liveChatSnackbarMessage by viewModel.liveChatSnackbarMessage.collectAsState()
+    val quickBannerDismissed by viewModel.quickBannerDismissed.collectAsState()
+
+    var pendingAdminPhotoProfile by remember { mutableStateOf<com.example.model.MarriageProfile?>(null) }
+    var pendingAdminDeleteProfile by remember { mutableStateOf<com.example.model.MarriageProfile?>(null) }
+
+    val adminCardPhotoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        val target = pendingAdminPhotoProfile
+        pendingAdminPhotoProfile = null
+        if (uri != null && target != null) {
+            viewModel.replaceProfilePhotoDirect(target, uri)
+        }
+    }
 
     DisposableEffect(lifecycleOwner, context) {
         val observer = LifecycleEventObserver { _, event ->
@@ -159,9 +186,10 @@ fun KhatabaNativeApp(
         }
     }
 
-    val isVerifiedAuthenticated = (currentMember != null && currentMember!!.emailVerified) ||
+    val isVerifiedAuthenticated = currentMember != null ||
         currentMatchmaker != null ||
         isAdmin
+    val hasChatIdentity = isVerifiedAuthenticated || quickGuestSession != null
 
     val greetingName = remember(currentMember, currentMatchmaker, isAdmin) {
         when {
@@ -185,8 +213,19 @@ fun KhatabaNativeApp(
         }
     }
 
-    LaunchedEffect(activeBottomTab, activeConversationId) {
-        if (activeBottomTab == BottomNavTab.MESSAGES && isVerifiedAuthenticated) {
+    LaunchedEffect(hasChatIdentity, quickGuestSession?.userId) {
+        if (hasChatIdentity) {
+            viewModel.repository.mergeConversationsAndMessages(persistToPrefs = false)
+            viewModel.repository.fetchChatStateFromServer()
+            while (true) {
+                delay(15000L)
+                viewModel.repository.fetchChatStateFromServer()
+            }
+        }
+    }
+
+    LaunchedEffect(activeBottomTab, activeConversationId, hasChatIdentity) {
+        if (activeBottomTab == BottomNavTab.MESSAGES && hasChatIdentity) {
             if (activeConversationId != null) {
                 viewModel.repository.markConversationRead(activeConversationId!!)
             }
@@ -194,8 +233,8 @@ fun KhatabaNativeApp(
         }
     }
 
-    LaunchedEffect(activeBottomTab, isVerifiedAuthenticated) {
-        if (activeBottomTab == BottomNavTab.MESSAGES && !isVerifiedAuthenticated) {
+    LaunchedEffect(activeBottomTab, hasChatIdentity) {
+        if (activeBottomTab == BottomNavTab.MESSAGES && !hasChatIdentity) {
             viewModel.selectBottomTab(BottomNavTab.ACCOUNT)
         }
     }
@@ -223,17 +262,23 @@ fun KhatabaNativeApp(
                     isFavorite = p.id in favoriteIds,
                     isDarkMode = isDarkMode,
                     canEditOrDelete = canModify,
+                    isAdmin = isAdmin,
+                    isPhotoUpdating = updatingPhotoProfileId == p.id,
                     onBack = { viewModel.closeProfileSpotlight() },
                     onToggleFavorite = { viewModel.toggleFavorite(p.id) },
                     onOpenInternalChat = { viewModel.openInternalChatWithProfile(p) },
                     onRequireAuthBeforeAction = { action -> viewModel.requireVerifiedAuthThen(action) },
                     onReportProfile = { reason -> viewModel.reportTarget(p.id, reason) },
                     onEditProfile = { viewModel.openAddRequestModal(p) },
-                    onDeleteProfile = { viewModel.deleteProfile(p.id) }
+                    onDeleteProfile = { viewModel.deleteProfile(p.id) },
+                    onQuickChangePhoto = { uri -> viewModel.replaceProfilePhotoDirect(p, uri) },
+                    onRemovePhoto = { viewModel.removeProfilePhotoDirect(p) },
+                    onTogglePhotoPrivacy = { viewModel.toggleProfilePhotoPrivacy(p) },
+                    onToggleVerification = { viewModel.toggleProfileVerification(p) }
                 )
             } else {
                 Column(modifier = Modifier.fillMaxSize()) {
-                    if (!isInsideActiveChat) {
+                    if (!isInsideActiveChat && activeBottomTab != BottomNavTab.LIVE_CHAT) {
                         MagicHeader(
                             activeProfileCount = allProfiles.size,
                             isDarkMode = isDarkMode,
@@ -591,13 +636,25 @@ fun KhatabaNativeApp(
                                                 ProfileMagicCard(
                                                     profile = profile,
                                                     isFavorite = profile.id in favoriteIds,
+                                                    isAdmin = isAdmin,
+                                                    isPhotoUpdating = updatingPhotoProfileId == profile.id,
                                                     onCardClick = { viewModel.openProfileSpotlight(profile) },
                                                     onFavoriteClick = { viewModel.toggleFavorite(profile.id) },
                                                     onMessageClick = { viewModel.openInternalChatWithProfile(profile) },
                                                     onWhatsAppClick = {
-                                                        viewModel.requireVerifiedAuthThen {
-                                                            ExternalActions.openWhatsAppForProfileInquiry(context, profile)
-                                                        }
+                                                        ExternalActions.openWhatsAppForProfileInquiry(context, profile)
+                                                    },
+                                                    onAdminChangePhoto = {
+                                                        pendingAdminPhotoProfile = profile
+                                                        adminCardPhotoPicker.launch(
+                                                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                                        )
+                                                    },
+                                                    onAdminEditClick = {
+                                                        viewModel.openAddRequestModal(profile)
+                                                    },
+                                                    onAdminDeleteClick = {
+                                                        pendingAdminDeleteProfile = profile
                                                     }
                                                 )
                                             }
@@ -639,18 +696,73 @@ fun KhatabaNativeApp(
                                 }
                             }
 
+                            BottomNavTab.LIVE_CHAT -> {
+                                val (liveSenderId, liveSenderName, _) = remember(
+                                    currentMember,
+                                    currentMatchmaker,
+                                    isAdmin,
+                                    quickGuestSession
+                                ) {
+                                    viewModel.resolveLiveChatSenderIdentity()
+                                }
+                                val hasLiveIdentity = currentMember != null ||
+                                    currentMatchmaker != null ||
+                                    isAdmin ||
+                                    quickGuestSession != null
+                                val isQuickGuestOnly = currentMember == null &&
+                                    currentMatchmaker == null &&
+                                    !isAdmin &&
+                                    quickGuestSession != null
+
+                                LiveChatScreen(
+                                    messages = liveChatMessages,
+                                    currentUserId = liveSenderId,
+                                    currentUserName = liveSenderName,
+                                    hasLiveChatIdentity = hasLiveIdentity,
+                                    isQuickGuestUser = isQuickGuestOnly,
+                                    isQuickBannerDismissed = quickBannerDismissed,
+                                    isAdmin = isAdmin,
+                                    isDarkMode = isDarkMode,
+                                    isLoading = isLiveChatLoading,
+                                    isSending = isLiveChatSending,
+                                    errorMessage = liveChatError,
+                                    snackbarMessage = liveChatSnackbarMessage,
+                                    onClearSnackbar = { viewModel.clearLiveChatSnackbar() },
+                                    onPollMessages = { viewModel.refreshLiveChatMessages(silent = true) },
+                                    onManualRefresh = { viewModel.refreshLiveChatMessages(silent = false) },
+                                    onOpenQuickLogin = { viewModel.openQuickLoginDialog() },
+                                    onSendMessage = { content, replyTo, onSent ->
+                                        viewModel.sendLiveChatMessage(content, replyTo, onSent)
+                                    },
+                                    onStartPrivateChat = { msg ->
+                                        viewModel.startPrivateChatFromLiveChat(msg)
+                                    },
+                                    onReportMessage = { msg, reason ->
+                                        viewModel.reportLiveChatMessage(msg, reason)
+                                    },
+                                    onBlockUser = { msg ->
+                                        viewModel.blockLiveChatUser(msg)
+                                    },
+                                    onDeleteMessageAdmin = { msgId ->
+                                        viewModel.deleteLiveChatMessageAdmin(msgId)
+                                    },
+                                    onDismissQuickBanner = { viewModel.dismissQuickLoginBanner() },
+                                    onGoToCompleteRegistration = { viewModel.goToAccountFromLiveChat() }
+                                )
+                            }
+
                             BottomNavTab.MESSAGES -> {
                                 val scope = rememberCoroutineScope()
-                                val authUserId = viewModel.repository.currentAuthenticatedUserIdOrNull() ?: ""
-                                val authUserName = viewModel.repository.currentActiveUserName()
-                                val authUserAliases = viewModel.repository.getCurrentUserAliases()
+                                val chatUserId = viewModel.repository.currentChatUserIdOrNull() ?: ""
+                                val chatUserName = viewModel.repository.currentChatUserName()
+                                val chatUserAliases = viewModel.repository.getCurrentUserAliases()
                                 MessagesScreen(
                                     conversations = conversations,
                                     allProfiles = allProfiles,
                                     activeConversationId = activeConversationId,
-                                    currentUserId = authUserId,
-                                    currentUserName = authUserName,
-                                    currentUserAliases = authUserAliases,
+                                    currentUserId = chatUserId,
+                                    currentUserName = chatUserName,
+                                    currentUserAliases = chatUserAliases,
                                     chatFilterTab = chatFilterTab,
                                     isDarkMode = isDarkMode,
                                     onSelectFilterTab = { viewModel.setChatFilterTab(it) },
@@ -695,6 +807,15 @@ fun KhatabaNativeApp(
                 }
             }
 
+            if (showQuickLoginDialog) {
+                QuickLoginDialog(
+                    isDarkMode = isDarkMode,
+                    isSubmitting = isQuickLoginSubmitting,
+                    onDismiss = { viewModel.dismissQuickLoginDialog() },
+                    onSubmitNickname = { nickname -> viewModel.submitQuickLogin(nickname) }
+                )
+            }
+
             if (showAddModal) {
                 AddRequestModal(
                     viewModel = viewModel,
@@ -721,6 +842,51 @@ fun KhatabaNativeApp(
                         }
                     },
                     onDismiss = { showAddStoryModal = false }
+                )
+            }
+
+            if (pendingAdminDeleteProfile != null) {
+                val targetDelete = pendingAdminDeleteProfile!!
+                AlertDialog(
+                    onDismissRequest = { pendingAdminDeleteProfile = null },
+                    containerColor = Color(0xFF170B2C),
+                    title = {
+                        Text(
+                            text = "🗑️ حذف الطلب #${targetDelete.id}",
+                            fontFamily = CairoFontFamily,
+                            color = Color(0xFFFCA5A5),
+                            fontSize = 15.5.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    },
+                    text = {
+                        Text(
+                            text = "هل تريد حذف الطلب #${targetDelete.id} (${targetDelete.name}) نهائياً من Supabase؟",
+                            fontFamily = TajawalFontFamily,
+                            color = Color(0xFFE2E8F0),
+                            fontSize = 13.sp
+                        )
+                    },
+                    confirmButton = {
+                        TextButton(
+                            onClick = {
+                                pendingAdminDeleteProfile = null
+                                viewModel.deleteProfile(targetDelete.id)
+                            }
+                        ) {
+                            Text(
+                                text = "تأكيد الحذف",
+                                fontFamily = CairoFontFamily,
+                                color = Color(0xFFEF4444),
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { pendingAdminDeleteProfile = null }) {
+                            Text("إلغاء", fontFamily = CairoFontFamily, color = Color(0xFFCBD5E1))
+                        }
+                    }
                 )
             }
 

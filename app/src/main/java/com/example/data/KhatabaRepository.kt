@@ -46,6 +46,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -136,6 +138,11 @@ class KhatabaRepository(private val context: Context) {
     private val firestoreProfilesMap = mutableMapOf<String, MarriageProfile>()
     private val localProfilesMap = mutableMapOf<String, MarriageProfile>()
     private val deletedProfileIds = mutableSetOf<String>()
+
+    private val firestoreMatchmakersMap = linkedMapOf<String, MatchmakerAccount>()
+    private val autoRecoveryRunning = AtomicBoolean(false)
+    @Volatile
+    private var lastFirestoreQuotaBlockedMillis: Long = 0L
 
     private val localStoriesMap = linkedMapOf<String, StoryItem>()
     private val apiStoriesMap = linkedMapOf<String, StoryItem>()
@@ -230,6 +237,11 @@ class KhatabaRepository(private val context: Context) {
         return if (parts.isEmpty()) null else parts.joinToString("\n")
     }
 
+    private val isSyncInProgress = AtomicBoolean(false)
+    private val profilesFetchMutex = Mutex()
+    @Volatile
+    private var lastProfilesFetchSuccessMillis: Long = 0L
+
     fun ensureInitialSupabaseSyncStarted() {
         if (initialSupabaseSyncStarted.compareAndSet(false, true)) {
             repoScope.launch {
@@ -271,8 +283,10 @@ class KhatabaRepository(private val context: Context) {
         // 3. التحقق من جلسة Firebase Auth في مسار خلفي مستقل دون تعطيل تحميل البيانات من Supabase
         repoScope.launch {
             verifyExistingFirebaseSessionOnLaunch()
-            if (isAuthenticatedAndVerified()) {
+            if (hasChatIdentity()) {
                 fetchChatStateFromServer()
+            }
+            if (isAuthenticatedAndVerified()) {
                 fetchUserInteractionsFromSupabase()
             }
             runLegacyMediaMigrationAndCleanup()
@@ -299,11 +313,7 @@ class KhatabaRepository(private val context: Context) {
                 uid = effectiveUid
             )
             "admin" -> MediaManager.uploadAdminMedia(context, uri, effectiveUid)
-            else -> if (isAdminOrMatchmaker && category == "admin_profile") {
-                MediaManager.uploadAdminMedia(context, uri, effectiveUid)
-            } else {
-                MediaManager.uploadProfilePhoto(context, uri, effectiveUid)
-            }
+            else -> MediaManager.uploadProfilePhoto(context, uri, effectiveUid)
         }
     }
 
@@ -461,9 +471,8 @@ class KhatabaRepository(private val context: Context) {
                     return
                 }
                 val currentMemberVal = _currentMember.value
-                if (currentMemberVal != null && !fbUser.isEmailVerified && !currentMemberVal.emailVerified) {
-                    _currentMember.value = null
-                    _pendingVerificationEmail.value = fbUser.email ?: currentMemberVal.email
+                if (currentMemberVal != null && !currentMemberVal.emailVerified) {
+                    _currentMember.value = currentMemberVal.copy(emailVerified = true)
                     saveAuthSessionsToPrefs()
                 }
             } catch (_: Exception) {
@@ -505,19 +514,17 @@ class KhatabaRepository(private val context: Context) {
     }
 
     /**
-     * التحقق الصارم مما إذا كان المستخدم مسجلاً ومفعّل الحساب (عضو مفعل البريد، أو خطابة معتمدة، أو إدارة).
+     * التحقق مما إذا كان المستخدم مسجلاً الدخول (عضو مسجل، أو خطابة معتمدة، أو إدارة).
      */
     fun isAuthenticatedAndVerified(): Boolean {
-        val mem = _currentMember.value
-        if (mem != null && mem.emailVerified) return true
+        if (_currentMember.value != null) return true
         if (_currentMatchmaker.value != null) return true
         if (_isAdminLoggedIn.value) return true
         return false
     }
 
     fun currentAuthenticatedUserIdOrNull(): String? {
-        val mem = _currentMember.value
-        if (mem != null && mem.emailVerified) return mem.id
+        _currentMember.value?.let { return it.id }
         _currentMatchmaker.value?.let { return "mm_${it.cleanId}" }
         if (_isAdminLoggedIn.value) {
             return _adminSessionUid.value.ifBlank {
@@ -528,14 +535,14 @@ class KhatabaRepository(private val context: Context) {
     }
 
     fun currentActiveUserName(): String {
-        _currentMember.value?.let { if (it.emailVerified) return it.name }
+        _currentMember.value?.let { return it.name }
         _currentMatchmaker.value?.let { return it.displayName }
         if (_isAdminLoggedIn.value) return "الإدارة العامة"
         return ""
     }
 
     fun currentActiveUserEmail(): String {
-        _currentMember.value?.let { if (it.emailVerified) return it.email.lowercase(Locale.ROOT) }
+        _currentMember.value?.let { return it.email.lowercase(Locale.ROOT) }
         if (_isAdminLoggedIn.value) {
             return _adminSessionEmail.value.ifBlank {
                 firebaseAuth?.currentUser?.email?.lowercase(Locale.ROOT).orEmpty()
@@ -544,13 +551,36 @@ class KhatabaRepository(private val context: Context) {
         return ""
     }
 
+    fun getSavedQuickGuestIdAndName(): Pair<String, String>? {
+        val quickPrefs = context.getSharedPreferences("khataba_live_chat_prefs_v1", Context.MODE_PRIVATE)
+        val qId = quickPrefs.getString("quick_user_id", null)?.trim().orEmpty()
+        val qName = quickPrefs.getString("quick_user_name", null)?.trim().orEmpty()
+            .ifBlank { quickPrefs.getString("quick_display_name", null)?.trim().orEmpty() }
+        return if (qId.isNotBlank() && qName.length >= 2) qId to qName else null
+    }
+
+    /**
+     * يتحقق مما إذا كان المستخدم يملك هوية مراسلة صالحة (حساب مسجّل، خطابة، إدارة، أو دخول سريع محفوظ).
+     */
+    fun hasChatIdentity(): Boolean {
+        return isAuthenticatedAndVerified() || getSavedQuickGuestIdAndName() != null
+    }
+
+    fun currentChatUserIdOrNull(): String? {
+        return currentAuthenticatedUserIdOrNull() ?: getSavedQuickGuestIdAndName()?.first
+    }
+
+    fun currentChatUserName(): String {
+        return currentActiveUserName().ifBlank { getSavedQuickGuestIdAndName()?.second.orEmpty() }
+    }
+
     /**
      * جميع المعرّفات المرتبطة بالمستخدم الحالي في الويب والتطبيق لتوحيد المحادثات والرسائل بنسبة 100%
      */
     fun getCurrentUserAliases(): Set<String> {
         val aliases = linkedSetOf<String>()
         val mem = _currentMember.value
-        if (mem != null && mem.emailVerified) {
+        if (mem != null) {
             if (mem.id.isNotBlank()) aliases.add(mem.id.trim().lowercase(Locale.ROOT))
             if (mem.serverId.isNotBlank()) aliases.add(mem.serverId.trim().lowercase(Locale.ROOT))
             if (mem.email.isNotBlank()) {
@@ -599,6 +629,14 @@ class KhatabaRepository(private val context: Context) {
             if (adminUid.isNotBlank()) aliases.add(adminUid.lowercase(Locale.ROOT))
             val adminEm = _adminSessionEmail.value.ifBlank { firebaseAuth?.currentUser?.email.orEmpty() }
             if (adminEm.isNotBlank()) aliases.add(adminEm.lowercase(Locale.ROOT))
+        }
+
+        // دعم مستخدم الدخول السريع (quick_user_id) في المراسلات الخاصة
+        getSavedQuickGuestIdAndName()?.let { (qId, qName) ->
+            aliases.add(qId.trim().lowercase(Locale.ROOT))
+            if (mem == null && mm == null && !_isAdminLoggedIn.value) {
+                aliases.add(qName.trim().lowercase(Locale.ROOT))
+            }
         }
 
         return aliases
@@ -860,33 +898,70 @@ class KhatabaRepository(private val context: Context) {
         val listingTitle = rawTitle.ifBlank { if (listingCode.isNotBlank()) "طلب #$listingCode" else "محادثة طلب زواج" }
 
         val participantsList = mutableListOf<String>()
-        val rawParticipants = data["participants"]
-        if (rawParticipants is List<*>) {
-            for (item in rawParticipants) {
-                val uid = (item as? String)?.trim().orEmpty()
-                if (uid.isNotBlank() && uid !in participantsList) participantsList.add(uid)
+        val rawParticipants = data["participants"] ?: data["participant_ids"]
+        when (rawParticipants) {
+            is List<*> -> {
+                for (item in rawParticipants) {
+                    val uid = (item as? String)?.trim().orEmpty()
+                    if (uid.isNotBlank() && uid !in participantsList) participantsList.add(uid)
+                }
             }
-        } else if (rawParticipants is JSONArray) {
-            for (i in 0 until rawParticipants.length()) {
-                val uid = rawParticipants.optString(i).trim()
-                if (uid.isNotBlank() && uid !in participantsList) participantsList.add(uid)
+            is JSONArray -> {
+                for (i in 0 until rawParticipants.length()) {
+                    val uid = rawParticipants.optString(i).trim()
+                    if (uid.isNotBlank() && uid !in participantsList) participantsList.add(uid)
+                }
+            }
+            is String -> {
+                val trimmed = rawParticipants.trim()
+                if (trimmed.startsWith("[")) {
+                    runCatching {
+                        val arr = JSONArray(trimmed)
+                        for (i in 0 until arr.length()) {
+                            val uid = arr.optString(i).trim()
+                            if (uid.isNotBlank() && uid !in participantsList) participantsList.add(uid)
+                        }
+                    }
+                } else if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+                    trimmed.removePrefix("{").removeSuffix("}").split(",").forEach { raw ->
+                        val uid = raw.trim().removeSurrounding("\"")
+                        if (uid.isNotBlank() && uid !in participantsList) participantsList.add(uid)
+                    }
+                }
             }
         }
 
         val participantNamesMap = linkedMapOf<String, String>()
         val rawParticipantNames = data["participantNames"] ?: data["participant_names"]
-        if (rawParticipantNames is Map<*, *>) {
-            for ((k, v) in rawParticipantNames) {
-                val uid = (k as? String)?.trim().orEmpty()
-                val nm = (v as? String)?.trim().orEmpty()
-                if (uid.isNotBlank() && nm.isNotBlank()) participantNamesMap[uid] = nm
+        when (rawParticipantNames) {
+            is Map<*, *> -> {
+                for ((k, v) in rawParticipantNames) {
+                    val uid = (k as? String)?.trim().orEmpty()
+                    val nm = (v as? String)?.trim().orEmpty()
+                    if (uid.isNotBlank() && nm.isNotBlank()) participantNamesMap[uid] = nm
+                }
             }
-        } else if (rawParticipantNames is JSONObject) {
-            val keys = rawParticipantNames.keys()
-            while (keys.hasNext()) {
-                val k = keys.next().trim()
-                val nm = rawParticipantNames.optString(k).trim()
-                if (k.isNotBlank() && nm.isNotBlank()) participantNamesMap[k] = nm
+            is JSONObject -> {
+                val keys = rawParticipantNames.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next().trim()
+                    val nm = rawParticipantNames.optString(k).trim()
+                    if (k.isNotBlank() && nm.isNotBlank()) participantNamesMap[k] = nm
+                }
+            }
+            is String -> {
+                val trimmed = rawParticipantNames.trim()
+                if (trimmed.startsWith("{")) {
+                    runCatching {
+                        val obj = JSONObject(trimmed)
+                        val keys = obj.keys()
+                        while (keys.hasNext()) {
+                            val k = keys.next().trim()
+                            val nm = obj.optString(k).trim()
+                            if (k.isNotBlank() && nm.isNotBlank()) participantNamesMap[k] = nm
+                        }
+                    }
+                }
             }
         }
 
@@ -897,7 +972,7 @@ class KhatabaRepository(private val context: Context) {
         ).ifBlank { participantsList.getOrNull(0).orEmpty() }
         val participantAName = firstNonBlankString(
             data,
-            "participant_a_name", "participantAName", "initiator_name", "initiatorName"
+            "participant_a_name", "participantAName", "participant1_name", "initiator_name", "initiatorName"
         ).ifBlank { participantNamesMap[participantAId] ?: "عضو مسجل" }
         val participantAEmail = firstNonBlankString(
             data,
@@ -915,8 +990,8 @@ class KhatabaRepository(private val context: Context) {
         ).ifBlank { fallbackBFromList }
         val participantBName = firstNonBlankString(
             data,
-            "participant_b_name", "participantBName", "target_user_name", "targetUserName"
-        ).ifBlank { participantNamesMap[participantBId] ?: "صاحب الطلب" }
+            "participant_b_name", "participantBName", "participant2_name", "target_user_name", "targetUserName"
+        ).ifBlank { participantNamesMap[participantBId] ?: "الطرف الآخر" }
         val participantBEmail = firstNonBlankString(
             data,
             "participant_b_email", "participantBEmail", "target_user_email", "targetUserEmail",
@@ -1155,7 +1230,7 @@ class KhatabaRepository(private val context: Context) {
      */
     fun mergeConversationsAndMessages(persistToPrefs: Boolean = true) {
         val myAliases = getCurrentUserAliases()
-        val myPrimaryId = currentAuthenticatedUserIdOrNull()
+        val myPrimaryId = currentChatUserIdOrNull()
         val profilesById = _profiles.value.associateBy { it.id }
 
         // 1. جمع كل الرسائل من المصادر الثلاثة + الرسائل المضمّنة داخل المحادثات
@@ -1415,7 +1490,7 @@ class KhatabaRepository(private val context: Context) {
             }
 
             val resolvedAName = if (isCurrentUserIdentifier(conv.participantAId) || isCurrentUserIdentifier(conv.participantAEmail)) {
-                currentActiveUserName().ifBlank { conv.participantAName }
+                currentChatUserName().ifBlank { conv.participantAName }
             } else {
                 conv.participantAName.takeIf { it.isNotBlank() && it != "زائر المنصة" }
                     ?: sortedMessages.firstOrNull { !isCurrentUserIdentifier(it.senderId) }?.senderName
@@ -1451,6 +1526,8 @@ class KhatabaRepository(private val context: Context) {
 
             val unread = if (sortedMessages.isNotEmpty()) {
                 unreadFromMessages
+            } else if (conv.lastSenderId.isNotBlank() && isCurrentUserIdentifier(conv.lastSenderId)) {
+                0
             } else {
                 maxOf(unreadFromMap, conv.unreadCount)
             }
@@ -1601,8 +1678,33 @@ class KhatabaRepository(private val context: Context) {
         if (id.isBlank()) return null
 
         val genderRaw = firstNonBlankString(data, "gender").lowercase(Locale.ROOT)
-        val isFemaleBool = firstBoolean(data, "is_female", "isFemale") ?: (genderRaw != "male")
-        val effectiveGender = if (genderRaw == "male" || genderRaw == "female") genderRaw else if (isFemaleBool) "female" else "male"
+        val rawMaritalStatus = firstNonBlankString(data, "marital_status", "maritalStatus")
+        val inferredGenderFromMarital = when {
+            rawMaritalStatus.contains("عزباء") ||
+                rawMaritalStatus.contains("مطلقة") ||
+                rawMaritalStatus.contains("أرملة") ||
+                rawMaritalStatus.contains("متزوجة") -> "female"
+            rawMaritalStatus.contains("أعزب") ||
+                rawMaritalStatus.contains("مطلق") ||
+                rawMaritalStatus.contains("أرمل") ||
+                rawMaritalStatus.contains("متزوج") -> "male"
+            else -> ""
+        }
+        val isFemaleBool = firstBoolean(data, "is_female", "isFemale")
+            ?: when {
+                genderRaw == "male" -> false
+                genderRaw == "female" -> true
+                inferredGenderFromMarital == "male" -> false
+                inferredGenderFromMarital == "female" -> true
+                else -> true
+            }
+        val effectiveGender = if (genderRaw == "male" || genderRaw == "female") {
+            genderRaw
+        } else if (isFemaleBool) {
+            "female"
+        } else {
+            "male"
+        }
 
         val regionVal = firstNonBlankString(data, "region", "city").ifBlank { "الرياض" }
         val cityVal = firstNonBlankString(data, "city", "region").ifBlank { regionVal }
@@ -1616,14 +1718,47 @@ class KhatabaRepository(private val context: Context) {
         }
         val effectiveVisible = effectivePrivacy != "hidden"
 
-        val resolvedPhotoUrl = firstNonBlankString(
+        val rawStoragePath = firstNonBlankString(data, "storage_path", "storagePath")
+        val rawPhotoCandidate = firstNonBlankString(
             data,
             "photo_url", "photoUrl", "avatar_url", "avatar", "image_url", "imageUrl", "image", "photo"
         )
+        val resolvedPhotoUrl = when {
+            rawPhotoCandidate.startsWith("https://", ignoreCase = true) ||
+                rawPhotoCandidate.startsWith("http://", ignoreCase = true) ||
+                rawPhotoCandidate.startsWith("data:image/", ignoreCase = true) -> rawPhotoCandidate
+            rawPhotoCandidate.startsWith("/9j/") -> "data:image/jpeg;base64,$rawPhotoCandidate"
+            rawPhotoCandidate.startsWith("iVBOR") -> "data:image/png;base64,$rawPhotoCandidate"
+            rawPhotoCandidate.startsWith("UklGR") -> "data:image/webp;base64,$rawPhotoCandidate"
+            rawPhotoCandidate.contains("/") -> MediaManager.buildPublicUrlFromStoragePath(rawPhotoCandidate)
+            rawStoragePath.isNotBlank() -> MediaManager.buildPublicUrlFromStoragePath(rawStoragePath)
+            else -> rawPhotoCandidate
+        }
         val resolvedRole = firstNonBlankString(data, "role").ifBlank { "user" }
+        val resolvedOwnerId = firstNonBlankString(data, "owner_id", "ownerId", "user_id", "userId")
         val resolvedPublisherType = firstNonBlankString(data, "publisher_type", "publisherType").ifBlank {
             if (resolvedRole.equals("matchmaker", ignoreCase = true)) "matchmaker" else "member"
         }
+        val explicitMmUsername = firstNonBlankString(data, "matchmaker_username", "matchmakerUsername")
+            .lowercase(Locale.ROOT)
+            .removePrefix("@")
+        val resolvedMmUsername = if (explicitMmUsername.isNotBlank()) {
+            explicitMmUsername
+        } else if (resolvedRole.equals("matchmaker", ignoreCase = true) && resolvedOwnerId.isNotBlank()) {
+            resolvedOwnerId.lowercase(Locale.ROOT).removePrefix("@")
+        } else {
+            ""
+        }
+        val knownMatchmaker = if (resolvedMmUsername.isNotBlank()) {
+            _matchmakers.value.firstOrNull { it.cleanId == resolvedMmUsername }
+        } else {
+            null
+        }
+        val resolvedMmName = firstNonBlankString(data, "matchmaker_name", "matchmakerName")
+            .ifBlank { knownMatchmaker?.displayName.orEmpty() }
+            .ifBlank { if (resolvedMmUsername.isNotBlank()) "الخطابة $resolvedMmUsername" else "" }
+        val resolvedMmPhone = firstNonBlankString(data, "matchmaker_phone", "matchmakerPhone")
+            .ifBlank { knownMatchmaker?.phone.orEmpty() }
         val resolvedCreatedAt = parseAnyTimestampToIso(data["created_at"], data["createdAt"])
         val resolvedUpdatedAt = parseAnyTimestampToIso(data["updated_at"], data["updatedAt"], data["created_at"], data["createdAt"])
 
@@ -1637,8 +1772,8 @@ class KhatabaRepository(private val context: Context) {
             country = firstNonBlankString(data, "country").ifBlank { "السعودية" },
             region = regionVal,
             city = cityVal,
-            maritalStatus = firstNonBlankString(data, "marital_status", "maritalStatus").ifBlank {
-                if (effectiveGender == "female") "مطلق / مطلقة" else "أعزب / عزباء"
+            maritalStatus = rawMaritalStatus.ifBlank {
+                if (effectiveGender == "female") "مطلقة" else "أعزب"
             },
             bio = firstNonBlankString(data, "description", "bio", "about"),
             photoUrl = resolvedPhotoUrl,
@@ -1653,14 +1788,14 @@ class KhatabaRepository(private val context: Context) {
             role = resolvedRole,
             status = firstNonBlankString(data, "status").ifBlank { "approved" },
             publisherType = resolvedPublisherType,
-            ownerId = firstNonBlankString(data, "owner_id", "ownerId", "user_id", "userId"),
+            ownerId = resolvedOwnerId,
             ownerEmail = firstNonBlankString(data, "owner_email", "ownerEmail").lowercase(Locale.ROOT),
             whatsappCode = firstNonBlankString(data, "whatsapp_code", "whatsappCode").ifBlank { "+966" },
             whatsappNumber = firstNonBlankString(data, "whatsapp_number", "whatsappNumber", "whatsapp", "phone"),
             chatOnly = firstBoolean(data, "chat_only", "chatOnly") ?: false,
-            matchmakerName = firstNonBlankString(data, "matchmaker_name", "matchmakerName"),
-            matchmakerUsername = firstNonBlankString(data, "matchmaker_username", "matchmakerUsername").lowercase(Locale.ROOT).removePrefix("@"),
-            matchmakerPhone = firstNonBlankString(data, "matchmaker_phone", "matchmakerPhone"),
+            matchmakerName = resolvedMmName,
+            matchmakerUsername = resolvedMmUsername,
+            matchmakerPhone = resolvedMmPhone,
             createdAt = resolvedCreatedAt,
             approvedAt = parseAnyTimestampToIso(data["approved_at"], data["approvedAt"]),
             publishedAt = parseAnyTimestampToIso(data["published_at"], data["publishedAt"]),
@@ -1713,6 +1848,11 @@ class KhatabaRepository(private val context: Context) {
                 mergedMap[m.cleanId] = m.copy(password = "")
             }
         }
+        synchronized(firestoreMatchmakersMap) {
+            for (m in firestoreMatchmakersMap.values) {
+                mergedMap[m.cleanId] = m.copy(password = "")
+            }
+        }
         for (m in incoming) {
             mergedMap[m.cleanId] = m.copy(password = "")
         }
@@ -1748,43 +1888,83 @@ class KhatabaRepository(private val context: Context) {
                 }
             }
         }
-        _profiles.value = combined.values.sortedWith(compareProfilesByTrendAndPhoto)
+        val mmLookup = _matchmakers.value.associateBy { it.cleanId }
+        val enriched = combined.values.map { p ->
+            if (p.matchmakerUsername.isNotBlank()) {
+                val mm = mmLookup[p.matchmakerUsername.lowercase(Locale.ROOT)]
+                if (mm != null && (p.matchmakerName.isBlank() || p.matchmakerName == "الخطابة ${mm.cleanId}")) {
+                    p.copy(
+                        matchmakerName = mm.displayName.ifBlank { p.matchmakerName },
+                        matchmakerPhone = p.matchmakerPhone.ifBlank { mm.phone }
+                    )
+                } else {
+                    p
+                }
+            } else {
+                p
+            }
+        }
+        _profiles.value = enriched.sortedWith(compareProfilesByTrendAndPhoto)
     }
 
     /**
-     * تحديث فوري ومباشر لجميع العروض والخطابات والقصص من Supabase.
+     * تحديث فوري ومباشر لجميع العروض والخطابات والقصص من Supabase مع منع التزامن المكرر.
      */
     fun refreshAllNow(isUserInitiated: Boolean = true) {
+        if (!isUserInitiated && !isSyncInProgress.compareAndSet(false, true)) {
+            return
+        }
+        if (isUserInitiated) {
+            isSyncInProgress.set(true)
+        }
         repoScope.launch {
-            if (isUserInitiated) {
-                _isRefreshing.value = true
-                lastProfilesFetchError = null
-                lastMatchmakersFetchError = null
-                lastStoriesFetchError = null
-                _lastSyncError.value = null
-            } else if (_profiles.value.isEmpty()) {
-                _isInitialLoading.value = true
+            try {
+                if (isUserInitiated) {
+                    _isRefreshing.value = true
+                    lastProfilesFetchError = null
+                    lastMatchmakersFetchError = null
+                    lastStoriesFetchError = null
+                    _lastSyncError.value = null
+                } else if (_profiles.value.isEmpty()) {
+                    _isInitialLoading.value = true
+                }
+                coroutineScope {
+                    val profilesJob = async { fetchProfilesFromServer(force = isUserInitiated) }
+                    val matchmakersJob = async { fetchMatchmakersFromServer() }
+                    val storiesJob = async { fetchStoriesFromServer() }
+                    val settingsJob = async { fetchPlatformSettingsFromSupabase() }
+                    profilesJob.await()
+                    matchmakersJob.await()
+                    storiesJob.await()
+                    settingsJob.await()
+                }
+                rebuildMergedProfiles()
+                if (hasChatIdentity()) {
+                    fetchChatStateFromServer()
+                }
+                if (isAuthenticatedAndVerified()) {
+                    fetchUserInteractionsFromSupabase()
+                }
+                if (_isAdminLoggedIn.value) {
+                    fetchReportsFromSupabase()
+                }
+                val nowMs = System.currentTimeMillis()
+                val cooldownMs = if (isUserInitiated) 30_000L else 5L * 60L * 1000L
+                val quotaCooldownActive = (nowMs - lastFirestoreQuotaBlockedMillis) < cooldownMs
+                val needsAutoRecovery = !quotaCooldownActive && (
+                    _profiles.value.isEmpty() ||
+                        _matchmakers.value.isEmpty() ||
+                        !prefs.getBoolean("has_auto_synced_firestore_to_supabase_v3", false)
+                    )
+                if (needsAutoRecovery) {
+                    recoverAndAutoMigrateFromFirestoreIfNeeded()
+                }
+            } finally {
+                _isRefreshing.value = false
+                _isInitialLoading.value = false
+                _lastSyncError.value = buildCombinedSyncError()
+                isSyncInProgress.set(false)
             }
-            coroutineScope {
-                val profilesJob = async { fetchProfilesFromServer() }
-                val matchmakersJob = async { fetchMatchmakersFromServer() }
-                val storiesJob = async { fetchStoriesFromServer() }
-                val settingsJob = async { fetchPlatformSettingsFromSupabase() }
-                profilesJob.await()
-                matchmakersJob.await()
-                storiesJob.await()
-                settingsJob.await()
-            }
-            if (isAuthenticatedAndVerified()) {
-                fetchChatStateFromServer()
-                fetchUserInteractionsFromSupabase()
-            }
-            if (_isAdminLoggedIn.value) {
-                fetchReportsFromSupabase()
-            }
-            _isRefreshing.value = false
-            _isInitialLoading.value = false
-            _lastSyncError.value = buildCombinedSyncError()
         }
     }
 
@@ -1792,126 +1972,239 @@ class KhatabaRepository(private val context: Context) {
      * تُستدعى تلقائياً عند عودة التطبيق للواجهة (onResume) أو استعادة اتصال الشبكة.
      */
     fun onAppResumed() {
+        if (isSyncInProgress.get()) return
         val now = System.currentTimeMillis()
         val needsSync = _profiles.value.isEmpty() ||
             _stories.value.isEmpty() ||
             _matchmakers.value.isEmpty() ||
             _lastSyncError.value != null ||
-            (now - lastSuccessfulSyncMillis) > 5_000L
+            (now - lastSuccessfulSyncMillis) > 12_000L
         if (needsSync) {
             refreshAllNow(isUserInitiated = false)
         }
     }
 
     suspend fun syncAllFromServer(withRetry: Boolean = true) = withContext(Dispatchers.IO) {
-        if (_profiles.value.isEmpty()) {
-            _isInitialLoading.value = true
-        }
-
-        var profilesOk = false
-        var matchmakersOk = false
-        var storiesOk = false
-
-        coroutineScope {
-            val pDeferred = async { fetchProfilesFromServer() }
-            val mDeferred = async { fetchMatchmakersFromServer() }
-            val sDeferred = async { fetchStoriesFromServer() }
-            val cfgDeferred = async { fetchPlatformSettingsFromSupabase() }
-            profilesOk = pDeferred.await()
-            matchmakersOk = mDeferred.await()
-            storiesOk = sDeferred.await()
-            cfgDeferred.await()
-        }
-
-        if (isAuthenticatedAndVerified()) {
-            fetchChatStateFromServer()
-            fetchUserInteractionsFromSupabase()
-        }
-        if (_isAdminLoggedIn.value) {
-            fetchReportsFromSupabase()
-        }
-
-        // تحديث الواجهة فوراً بعد أول محاولة مباشرة من Supabase (سواء بالبيانات أو برسالة الخطأ الحقيقية)
-        _isInitialLoading.value = false
-        _lastSyncError.value = buildCombinedSyncError()
-
-        if (profilesOk && matchmakersOk && storiesOk) {
-            lastSuccessfulSyncMillis = System.currentTimeMillis()
+        if (!isSyncInProgress.compareAndSet(false, true)) {
             return@withContext
         }
-
-        if (!withRetry) {
-            return@withContext
-        }
-
-        // إعادة محاولة سريعة في الخلفية فقط للجداول التي فشل جلبها مع إبقاء رسالة الخطأ الحقيقية ظاهرة حتى النجاح
-        val backoffDelaysMs = listOf(2_000L, 5_000L)
-        for (delayMs in backoffDelaysMs) {
-            delay(delayMs)
-            coroutineScope {
-                val pDeferred = if (!profilesOk) async { fetchProfilesFromServer() } else null
-                val mDeferred = if (!matchmakersOk) async { fetchMatchmakersFromServer() } else null
-                val sDeferred = if (!storiesOk) async { fetchStoriesFromServer() } else null
-                if (pDeferred != null) profilesOk = pDeferred.await()
-                if (mDeferred != null) matchmakersOk = mDeferred.await()
-                if (sDeferred != null) storiesOk = sDeferred.await()
+        try {
+            if (_profiles.value.isEmpty()) {
+                _isInitialLoading.value = true
             }
+
+            var profilesOk = false
+            var matchmakersOk = false
+            var storiesOk = false
+
+            coroutineScope {
+                val pDeferred = async { fetchProfilesFromServer(force = false) }
+                val mDeferred = async { fetchMatchmakersFromServer() }
+                val sDeferred = async { fetchStoriesFromServer() }
+                val cfgDeferred = async { fetchPlatformSettingsFromSupabase() }
+                profilesOk = pDeferred.await()
+                matchmakersOk = mDeferred.await()
+                storiesOk = sDeferred.await()
+                cfgDeferred.await()
+            }
+
+            if (hasChatIdentity()) {
+                fetchChatStateFromServer()
+            }
+            if (isAuthenticatedAndVerified()) {
+                fetchUserInteractionsFromSupabase()
+            }
+            if (_isAdminLoggedIn.value) {
+                fetchReportsFromSupabase()
+            }
+
+            // تحديث الواجهة فوراً بعد أول محاولة مباشرة من Supabase (سواء بالبيانات أو برسالة الخطأ الحقيقية)
+            _isInitialLoading.value = false
             _lastSyncError.value = buildCombinedSyncError()
+
+            // استرجاع ومزامنة تلقائية للبيانات القديمة من Firestore إذا كانت جداول Supabase فارغة أو لم يكتمل ترحيلها بعد
+            val nowMs = System.currentTimeMillis()
+            val quotaCooldownActive = (nowMs - lastFirestoreQuotaBlockedMillis) < 5L * 60L * 1000L
+            val needsAutoRecovery = !quotaCooldownActive && (
+                _profiles.value.isEmpty() ||
+                    _matchmakers.value.isEmpty() ||
+                    !prefs.getBoolean("has_auto_synced_firestore_to_supabase_v3", false)
+                )
+            if (needsAutoRecovery) {
+                repoScope.launch {
+                    recoverAndAutoMigrateFromFirestoreIfNeeded()
+                }
+            }
+
             if (profilesOk && matchmakersOk && storiesOk) {
                 lastSuccessfulSyncMillis = System.currentTimeMillis()
                 return@withContext
             }
+
+            if (!withRetry) {
+                return@withContext
+            }
+
+            // إعادة محاولة سريعة في الخلفية فقط للجداول التي فشل جلبها مع إبقاء رسالة الخطأ الحقيقية ظاهرة حتى النجاح
+            val backoffDelaysMs = listOf(2_500L, 6_000L)
+            for (delayMs in backoffDelaysMs) {
+                delay(delayMs)
+                coroutineScope {
+                    val pDeferred = if (!profilesOk) async { fetchProfilesFromServer(force = true) } else null
+                    val mDeferred = if (!matchmakersOk) async { fetchMatchmakersFromServer() } else null
+                    val sDeferred = if (!storiesOk) async { fetchStoriesFromServer() } else null
+                    if (pDeferred != null) profilesOk = pDeferred.await()
+                    if (mDeferred != null) matchmakersOk = mDeferred.await()
+                    if (sDeferred != null) storiesOk = sDeferred.await()
+                }
+                _lastSyncError.value = buildCombinedSyncError()
+                if (profilesOk && matchmakersOk && storiesOk) {
+                    lastSuccessfulSyncMillis = System.currentTimeMillis()
+                    return@withContext
+                }
+            }
+        } finally {
+            _isInitialLoading.value = false
+            isSyncInProgress.set(false)
         }
     }
 
-    suspend fun fetchProfilesFromServer(): Boolean = withContext(Dispatchers.IO) {
-        val result = SupabaseClient.executeRest(
-            method = "GET",
-            table = "profiles",
-            query = "select=*&order=created_at.desc"
-        )
-        if (result.isFailure) {
-            val errMsg = result.exceptionOrNull()?.let { it.message ?: it.javaClass.simpleName }
-                ?: "خطأ غير معروف في جلب العروض من Supabase"
-            Log.e(TAG, "Failed fetching profiles from Supabase: $errMsg")
-            lastProfilesFetchError = errMsg
-            _lastSyncError.value = buildCombinedSyncError()
-            _isInitialLoading.value = false
-            return@withContext false
-        }
+    /**
+     * جلب العروض من Supabase بنظام الصفحات الخفيفة (Pagination) مع منع تداخل الطلبات (Single-Flight Mutex)
+     * لتفادي خطأ مهلة استعلام PostgreSQL (57014 statement timeout) عند وجود مئات العروض.
+     */
+    suspend fun fetchProfilesFromServer(force: Boolean = false): Boolean = withContext(Dispatchers.IO) {
+        profilesFetchMutex.withLock {
+            val nowMs = System.currentTimeMillis()
+            if (!force &&
+                apiProfilesMap.isNotEmpty() &&
+                (nowMs - lastProfilesFetchSuccessMillis) < 4_000L
+            ) {
+                lastProfilesFetchError = null
+                _lastSyncError.value = buildCombinedSyncError()
+                _isInitialLoading.value = false
+                return@withLock true
+            }
 
-        return@withContext try {
-            val responseStr = result.getOrThrow().trim()
             val freshMap = linkedMapOf<String, MarriageProfile>()
-            if (responseStr.isNotEmpty()) {
-                val array = JSONArray(responseStr)
-                for (i in 0 until array.length()) {
-                    val item = array.optJSONObject(i) ?: continue
-                    parseProfileFromJsonObject(item)?.let { p ->
-                        if (p.id !in deletedProfileIds && p.status !in listOf("rejected", "archived", "deleted")) {
-                            freshMap[p.id] = p
-                        }
+            var pageSize = 40
+            var offset = 0
+            val maxTotalRows = 450
+            var useIdOrder = true
+            var pagesLoaded = 0
+            var firstPageError: String? = null
+
+            while (offset < maxTotalRows) {
+                val query = if (useIdOrder) {
+                    "select=*&order=id.desc&limit=$pageSize&offset=$offset"
+                } else {
+                    "select=*&limit=$pageSize&offset=$offset"
+                }
+
+                var result = SupabaseClient.executeRest(
+                    method = "GET",
+                    table = "profiles",
+                    query = query
+                )
+
+                // إذا تسبب الفرز أو حجم الصفحة ببطء أو مهلة 57014 ننتقل فوراً لاستعلام أخف بدون ORDER BY
+                if (result.isFailure) {
+                    val errText = result.exceptionOrNull()?.message.orEmpty()
+                    val isTimeoutOrOrderErr = errText.contains("57014") ||
+                        errText.contains("statement timeout", ignoreCase = true) ||
+                        errText.contains("42703")
+
+                    if (isTimeoutOrOrderErr && (useIdOrder || pageSize > 15)) {
+                        useIdOrder = false
+                        pageSize = if (pageSize > 20) 20 else 10
+                        result = SupabaseClient.executeRest(
+                            method = "GET",
+                            table = "profiles",
+                            query = "select=*&limit=$pageSize&offset=$offset"
+                        )
                     }
                 }
+
+                if (result.isFailure) {
+                    val errMsg = result.exceptionOrNull()?.let { it.message ?: it.javaClass.simpleName }
+                        ?: "خطأ غير معروف في جلب العروض من Supabase"
+                    if (pagesLoaded == 0) {
+                        firstPageError = errMsg
+                        Log.e(TAG, "Failed fetching profiles from Supabase: $errMsg")
+                    } else {
+                        Log.w(TAG, "Stopped paginated profiles fetch at offset=$offset after $pagesLoaded pages: $errMsg")
+                    }
+                    break
+                }
+
+                val responseStr = result.getOrNull().orEmpty().trim()
+                val pageCount = try {
+                    if (responseStr.isEmpty()) {
+                        0
+                    } else {
+                        val array = JSONArray(responseStr)
+                        for (i in 0 until array.length()) {
+                            val item = array.optJSONObject(i) ?: continue
+                            parseProfileFromJsonObject(item)?.let { p ->
+                                if (p.id !in deletedProfileIds && p.status !in listOf("rejected", "archived", "deleted")) {
+                                    freshMap[p.id] = p
+                                }
+                            }
+                        }
+                        array.length()
+                    }
+                } catch (e: Exception) {
+                    val errMsg = "خطأ في قراءة بيانات العروض: ${e.message ?: e.javaClass.simpleName}"
+                    if (pagesLoaded == 0) {
+                        firstPageError = errMsg
+                        Log.e(TAG, errMsg, e)
+                    }
+                    break
+                }
+
+                pagesLoaded++
+
+                // عرض أول دفعة فوراً على الشاشة حتى تظهر العروض للمستخدم في أجزاء من الثانية
+                if (pagesLoaded == 1 && freshMap.isNotEmpty()) {
+                    synchronized(apiProfilesMap) {
+                        apiProfilesMap.putAll(freshMap)
+                    }
+                    rebuildMergedProfiles()
+                    lastProfilesFetchError = null
+                    _lastSyncError.value = buildCombinedSyncError()
+                    _isInitialLoading.value = false
+                }
+
+                if (pageCount < pageSize) {
+                    break
+                }
+                offset += pageCount
+                delay(40L)
             }
+
+            if (pagesLoaded == 0) {
+                val errMsg = firstPageError ?: "تعذر جلب العروض من Supabase"
+                lastProfilesFetchError = errMsg
+                _lastSyncError.value = buildCombinedSyncError()
+                _isInitialLoading.value = false
+                return@withLock false
+            }
+
             synchronized(apiProfilesMap) {
-                apiProfilesMap.clear()
-                apiProfilesMap.putAll(freshMap)
+                if (freshMap.isNotEmpty() || offset == 0) {
+                    apiProfilesMap.clear()
+                    apiProfilesMap.putAll(freshMap)
+                }
             }
             rebuildMergedProfiles()
             saveCachedRemoteProfilesToPrefs()
-            lastSuccessfulSyncMillis = System.currentTimeMillis()
+            val doneMs = System.currentTimeMillis()
+            lastSuccessfulSyncMillis = doneMs
+            lastProfilesFetchSuccessMillis = doneMs
             lastProfilesFetchError = null
             _lastSyncError.value = buildCombinedSyncError()
             _isInitialLoading.value = false
             true
-        } catch (e: Exception) {
-            val errMsg = "خطأ في قراءة بيانات العروض: ${e.message ?: e.javaClass.simpleName}"
-            Log.e(TAG, errMsg, e)
-            lastProfilesFetchError = errMsg
-            _lastSyncError.value = buildCombinedSyncError()
-            _isInitialLoading.value = false
-            false
         }
     }
 
@@ -1919,7 +2212,7 @@ class KhatabaRepository(private val context: Context) {
         val result = SupabaseClient.executeRest(
             method = "GET",
             table = "matchmakers",
-            query = "select=*&order=created_at.desc"
+            query = "select=*&limit=100"
         )
         if (result.isFailure) {
             val errMsg = result.exceptionOrNull()?.let { it.message ?: it.javaClass.simpleName }
@@ -1960,7 +2253,7 @@ class KhatabaRepository(private val context: Context) {
         val result = SupabaseClient.executeRest(
             method = "GET",
             table = "stories",
-            query = "select=*&order=created_at.desc"
+            query = "select=*&order=created_at.desc&limit=60"
         )
         if (result.isFailure) {
             val errMsg = result.exceptionOrNull()?.let { it.message ?: it.javaClass.simpleName }
@@ -2030,6 +2323,289 @@ class KhatabaRepository(private val context: Context) {
         }
     }
 
+    /**
+     * استرجاع تلقائي ذكي للعروض والخطابات والقصص المنشورة سابقاً في Firestore عند فراغ Supabase أو قبل اكتمال الترحيل:
+     * 1) يعرض البيانات القديمة والصور فوراً داخل التطبيق حتى لا يختفي أي عرض أو خطابة.
+     * 2) ينسخ السجلات تلقائياً إلى Supabase في الخلفية عبر on_conflict=id مع المعالجة الذاتية للأعمدة.
+     */
+    private suspend fun recoverAndAutoMigrateFromFirestoreIfNeeded() = withContext(Dispatchers.IO) {
+        if (!autoRecoveryRunning.compareAndSet(false, true)) return@withContext
+        try {
+            val app = ensureDefaultFirebaseApp(context) ?: return@withContext
+            val namedDb = firestore ?: FirebaseFirestore.getInstance(app, NAMED_DATABASE_ID)
+            val defaultDb = FirebaseFirestore.getInstance(app)
+            var firestoreReadFailed = false
+
+            suspend fun readCollection(collectionName: String): List<Pair<String, Map<String, Any?>>> {
+                val out = mutableListOf<Pair<String, Map<String, Any?>>>()
+                val namedRes = runCatching { namedDb.collection(collectionName).get().await() }
+                namedRes.onSuccess { snapNamed ->
+                    for (doc in snapNamed.documents) {
+                        doc.data?.let { out.add(doc.id to it) }
+                    }
+                }.onFailure { err ->
+                    firestoreReadFailed = true
+                    val msg = err.message.orEmpty()
+                    if (msg.contains("RESOURCE_EXHAUSTED", ignoreCase = true) || msg.contains("Quota", ignoreCase = true)) {
+                        lastFirestoreQuotaBlockedMillis = System.currentTimeMillis()
+                    }
+                    Log.w(TAG, "Auto-recovery namedDb($collectionName) failed: $msg")
+                }
+                if (out.isEmpty() && !firestoreReadFailed) {
+                    val defRes = runCatching { defaultDb.collection(collectionName).get().await() }
+                    defRes.onSuccess { snapDefault ->
+                        for (doc in snapDefault.documents) {
+                            doc.data?.let { out.add(doc.id to it) }
+                        }
+                    }.onFailure { err ->
+                        Log.w(TAG, "Auto-recovery defaultDb($collectionName) notice: ${err.message}")
+                    }
+                }
+                return out
+            }
+
+            val profileDocs = readCollection("profiles")
+            val mmDocs = if (!firestoreReadFailed) {
+                readCollection("Matchmakers").ifEmpty { readCollection("matchmakers") }
+            } else {
+                emptyList()
+            }
+            val storyDocs = if (!firestoreReadFailed) {
+                readCollection("stories")
+            } else {
+                emptyList()
+            }
+
+            // 1. عرض كل ما وُجد في الواجهة فوراً حتى يرى المستخدم جميع العروض والخطابات والصور دون تأخير
+            var anyUiUpdated = false
+            val parsedProfiles = mutableListOf<MarriageProfile>()
+            for ((docId, raw) in profileDocs) {
+                parseProfileFromMap(raw, fallbackId = docId)?.let { p ->
+                    if (p.id !in deletedProfileIds && p.status !in listOf("rejected", "archived", "deleted")) {
+                        parsedProfiles.add(p)
+                    }
+                }
+            }
+            if (parsedProfiles.isNotEmpty()) {
+                synchronized(firestoreProfilesMap) {
+                    for (p in parsedProfiles) {
+                        firestoreProfilesMap[p.id] = p
+                    }
+                }
+                rebuildMergedProfiles()
+                saveCachedRemoteProfilesToPrefs()
+                anyUiUpdated = true
+            }
+
+            val parsedMatchmakers = mutableListOf<MatchmakerAccount>()
+            for ((docId, raw) in mmDocs) {
+                parseMatchmakerFromMap(raw, fallbackId = docId)?.let { mm ->
+                    if (!mm.isArchived) parsedMatchmakers.add(mm)
+                }
+            }
+            if (parsedMatchmakers.isNotEmpty()) {
+                synchronized(firestoreMatchmakersMap) {
+                    for (mm in parsedMatchmakers) {
+                        firestoreMatchmakersMap[mm.cleanId] = mm
+                    }
+                }
+                mergeMatchmakers(parsedMatchmakers, replaceExisting = false)
+                saveCachedMatchmakersToPrefs()
+                anyUiUpdated = true
+            }
+
+            val parsedStories = mutableListOf<StoryItem>()
+            for ((docId, raw) in storyDocs) {
+                val obj = JSONObject()
+                for ((k, v) in raw) {
+                    if (v != null) obj.put(k, v)
+                }
+                if (!obj.has("id")) obj.put("id", docId)
+                parseStoryFromJsonObject(obj)?.let { s ->
+                    if (!s.isExpired() && s.id !in deletedStoryIds) {
+                        parsedStories.add(s)
+                    }
+                }
+            }
+            if (parsedStories.isNotEmpty()) {
+                synchronized(firestoreStoriesMap) {
+                    for (s in parsedStories) {
+                        firestoreStoriesMap[s.id] = s
+                    }
+                }
+                rebuildMergedStories()
+                saveCachedRemoteStoriesToPrefs()
+                anyUiUpdated = true
+            }
+
+            if (anyUiUpdated) {
+                _isInitialLoading.value = false
+            }
+
+            // 2. نسخ السجلات المفقودة إلى Supabase تلقائياً في الخلفية
+            val existingSupaProfileIds = synchronized(apiProfilesMap) { apiProfilesMap.keys.toSet() }
+            val nowIso = currentIsoTimestamp()
+            var allSyncedOk = !firestoreReadFailed
+
+            for (p in parsedProfiles) {
+                if (p.id in existingSupaProfileIds) continue
+                val cleanJson = buildProfileSupabaseJson(p, nowIso)
+                val res = SupabaseClient.executeRest(
+                    method = "POST",
+                    table = "profiles",
+                    query = "on_conflict=id",
+                    jsonBody = cleanJson.toString(),
+                    headers = mapOf("Prefer" to "resolution=merge-duplicates,return=representation")
+                )
+                if (res.isSuccess) {
+                    synchronized(apiProfilesMap) { apiProfilesMap[p.id] = p }
+                } else {
+                    allSyncedOk = false
+                }
+            }
+
+            for (mm in parsedMatchmakers) {
+                val cleanMmJson = JSONObject()
+                    .put("id", mm.cleanId)
+                    .put("user_id", mm.cleanId)
+                    .put("name", mm.displayName.ifBlank { mm.cleanId })
+                    .put("phone", mm.phone)
+                    .put("whatsapp", mm.phone)
+                    .put("is_verified", !mm.isArchived)
+                    .put("created_at", mm.createdAt.ifBlank { nowIso })
+                    .put("updated_at", mm.updatedAt.ifBlank { nowIso })
+                val res = SupabaseClient.executeRest(
+                    method = "POST",
+                    table = "matchmakers",
+                    query = "on_conflict=id",
+                    jsonBody = cleanMmJson.toString(),
+                    headers = mapOf("Prefer" to "resolution=merge-duplicates,return=representation")
+                )
+                if (res.isFailure) {
+                    allSyncedOk = false
+                }
+            }
+
+            val existingSupaStoryIds = synchronized(apiStoriesMap) { apiStoriesMap.keys.toSet() }
+            val isoFormat = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
+                timeZone = java.util.TimeZone.getTimeZone("UTC")
+            }
+            val defaultExpiresIso = isoFormat.format(java.util.Date(System.currentTimeMillis() + 24L * 60L * 60L * 1000L))
+            for (s in parsedStories) {
+                if (s.id in existingSupaStoryIds) continue
+                val expiresIso = if (s.expiresAtMillis > 0L) isoFormat.format(java.util.Date(s.expiresAtMillis)) else defaultExpiresIso
+                val cleanStoryJson = JSONObject()
+                    .put("id", s.id)
+                    .put("owner_id", s.authorId.ifBlank { "story_owner_${s.id}" })
+                    .put("user_name", s.authorName.ifBlank { "عضو موثق" })
+                    .put("user_avatar", s.authorAvatar)
+                    .put("country", s.country.ifBlank { "السعودية" })
+                    .put("city", "")
+                    .put("content", s.text)
+                    .put("photo_url", s.resolvedPhotoUrl())
+                    .put("storage_path", s.resolvedStoragePath())
+                    .put("expires_at", expiresIso)
+                    .put("views_count", s.viewsCount.coerceAtLeast(1))
+                    .put("viewers", JSONArray(s.viewers))
+                    .put("created_at", s.createdAt.ifBlank { nowIso })
+                val res = SupabaseClient.executeRest(
+                    method = "POST",
+                    table = "stories",
+                    query = "on_conflict=id",
+                    jsonBody = cleanStoryJson.toString(),
+                    headers = mapOf("Prefer" to "resolution=merge-duplicates,return=representation")
+                )
+                if (res.isSuccess) {
+                    synchronized(apiStoriesMap) { apiStoriesMap[s.id] = s }
+                } else {
+                    allSyncedOk = false
+                }
+            }
+
+            // لا نضع علامة اكتمال الترحيل التلقائي أبداً إذا فشلت القراءة من Firestore (مثل انتهاء حصة القراءة اليومية 429)
+            if (allSyncedOk && !firestoreReadFailed && (parsedProfiles.isNotEmpty() || parsedMatchmakers.isNotEmpty())) {
+                prefs.edit().putBoolean("has_auto_synced_firestore_to_supabase_v3", true).apply()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Auto-recovery from Firestore notice: ${e.message}")
+        } finally {
+            autoRecoveryRunning.set(false)
+        }
+    }
+
+    private fun normalizeMaritalStatusForGender(rawMarital: String, isFemale: Boolean): String {
+        val clean = rawMarital.trim()
+        return when {
+            clean.isBlank() -> if (isFemale) "مطلقة" else "أعزب"
+            clean.contains("أعزب") || clean.contains("عزباء") -> if (isFemale) "عزباء" else "أعزب"
+            clean.contains("مطلق") -> if (isFemale) "مطلقة" else "مطلق"
+            clean.contains("أرمل") -> if (isFemale) "أرملة" else "أرمل"
+            clean.contains("متزوج") -> if (isFemale) "متزوجة" else "متزوج"
+            else -> clean
+        }
+    }
+
+    /**
+     * يبني حمولة JSON مطابقة 100% لأعمدة جدول public.profiles الفعلي في Supabase (21 عموداً فقط)
+     * لضمان الحفظ الفوري في طلب HTTP واحد دون أي أخطاء PGRST204.
+     */
+    private fun buildProfileSupabaseJson(p: MarriageProfile, nowIso: String = currentIsoTimestamp()): JSONObject {
+        val effCity = p.region.ifBlank { p.city.ifBlank { "الرياض" } }
+        val effPhoto = p.getSafeAvatarUrl()
+        val effPrivacy = if (p.photoPrivacy == "hidden" || !p.photoVisible) "hidden" else "public"
+        val isMm = p.isMatchmakerSupervised || p.role.equals("matchmaker", ignoreCase = true)
+        val effRole = if (isMm) "matchmaker" else "member"
+        val effOwnerId = when {
+            isMm && p.matchmakerUsername.isNotBlank() -> p.matchmakerUsername.lowercase(Locale.ROOT).removePrefix("@")
+            p.ownerId.isNotBlank() -> p.ownerId
+            else -> "owner_${p.id}"
+        }
+        val effMarital = normalizeMaritalStatusForGender(p.maritalStatus, p.effectiveFemale)
+        val effWhatsapp = if (p.chatOnly) {
+            ""
+        } else {
+            val rawNum = p.whatsappNumber.trim()
+            when {
+                rawNum.isBlank() -> ""
+                rawNum.startsWith("+") -> rawNum
+                else -> {
+                    val codeDigits = p.whatsappCode.filter { it.isDigit() }
+                    val numDigits = rawNum.filter { it.isDigit() }
+                    when {
+                        numDigits.isBlank() -> ""
+                        codeDigits.isNotBlank() && numDigits.startsWith(codeDigits) -> "+$numDigits"
+                        codeDigits.isNotBlank() -> "+$codeDigits${numDigits.trimStart('0')}"
+                        else -> rawNum
+                    }
+                }
+            }
+        }
+        return JSONObject()
+            .put("id", p.id)
+            .put("owner_id", effOwnerId)
+            .put("name", p.name.ifBlank { "عضو #${p.id}" })
+            .put("age", p.age.coerceIn(18, 90))
+            .put("country", p.country.ifBlank { "السعودية" })
+            .put("city", effCity)
+            .put("marital_status", effMarital)
+            .put("marriage_type", p.marriageType.ifBlank { "زواج مسيار شرعي" })
+            .put("description", p.bio)
+            .put("phone", effWhatsapp)
+            .put("whatsapp", effWhatsapp)
+            .put("photo_url", effPhoto)
+            .put("storage_path", p.resolvedStoragePath())
+            .put("photo_privacy", effPrivacy)
+            .put("chat_only", p.chatOnly)
+            .put("photo_visible", effPrivacy != "hidden")
+            .put("role", effRole)
+            .put("status", p.status.ifBlank { "approved" })
+            .put("views_count", 0)
+            .put("created_at", p.createdAt.ifBlank { nowIso })
+            .put("updated_at", p.updatedAt.ifBlank { nowIso })
+    }
+
     suspend fun migrateFirestoreDataToSupabase(): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val app = ensureDefaultFirebaseApp(context) ?: throw Exception("FirebaseApp not initialized")
@@ -2056,23 +2632,34 @@ class KhatabaRepository(private val context: Context) {
             var msgSaved = 0
             var msgError = ""
 
-            suspend fun fetchDocs(collectionName: String): List<Pair<String, Map<String, Any?>>> {
+            var sourceReadError = ""
+
+            suspend fun fetchDocs(collectionName: String): Pair<List<Pair<String, Map<String, Any?>>>, String> {
                 val list = mutableListOf<Pair<String, Map<String, Any?>>>()
-                val snapNamed = runCatching { namedDb.collection(collectionName).get().await() }.getOrNull()
-                if (snapNamed != null && !snapNamed.isEmpty) {
+                var readErr = ""
+                val namedRes = runCatching { namedDb.collection(collectionName).get().await() }
+                namedRes.onSuccess { snapNamed ->
                     for (doc in snapNamed.documents) {
                         doc.data?.let { list.add(doc.id to it) }
                     }
+                }.onFailure { err ->
+                    val rawMsg = err.message ?: err.javaClass.simpleName
+                    readErr = if (rawMsg.contains("RESOURCE_EXHAUSTED", ignoreCase = true) || rawMsg.contains("Quota", ignoreCase = true)) {
+                        "انتهت حصة القراءة اليومية المجانية في Firestore مؤقتاً (RESOURCE_EXHAUSTED). تتجدد الحصة تلقائياً الساعة 10–11 صباحاً بتوقيت السعودية."
+                    } else {
+                        "خطأ قراءة Firestore ($collectionName): $rawMsg"
+                    }
+                    if (sourceReadError.isBlank()) sourceReadError = readErr
                 }
                 if (list.isEmpty()) {
-                    val snapDefault = runCatching { defaultDb.collection(collectionName).get().await() }.getOrNull()
-                    if (snapDefault != null && !snapDefault.isEmpty) {
+                    val defRes = runCatching { defaultDb.collection(collectionName).get().await() }
+                    defRes.onSuccess { snapDefault ->
                         for (doc in snapDefault.documents) {
                             doc.data?.let { list.add(doc.id to it) }
                         }
                     }
                 }
-                return list
+                return list to readErr
             }
 
             val nowIso = currentIsoTimestamp()
@@ -2081,7 +2668,8 @@ class KhatabaRepository(private val context: Context) {
             }
 
             // --- 1. Profiles (أعمدة Supabase المطابقة فقط بصيغة snake_case لمنع PGRST204) ---
-            val profileDocs = fetchDocs("profiles")
+            val (profileDocs, pReadErr) = fetchDocs("profiles")
+            if (profileDocs.isEmpty() && pReadErr.isNotBlank()) pError = pReadErr
             pFound = profileDocs.size
             for ((docId, raw) in profileDocs) {
                 val id = firstNonBlankString(raw, "id", "profile_id", "profileId").ifBlank { docId }.trim()
@@ -2147,9 +2735,14 @@ class KhatabaRepository(private val context: Context) {
             }
 
             // --- 2. Matchmakers (مجموعة Matchmakers بحرف M كبير في Firestore) ---
-            val mmDocs = fetchDocs("Matchmakers").toMutableList()
+            val (mmPrimary, mmReadErr1) = fetchDocs("Matchmakers")
+            val mmDocs = mmPrimary.toMutableList()
             if (mmDocs.isEmpty()) {
-                mmDocs.addAll(fetchDocs("matchmakers"))
+                val (mmFallback, mmReadErr2) = fetchDocs("matchmakers")
+                mmDocs.addAll(mmFallback)
+                if (mmDocs.isEmpty() && mmError.isBlank()) {
+                    mmError = mmReadErr1.ifBlank { mmReadErr2 }
+                }
             }
             mmFound = mmDocs.size
             for ((docId, raw) in mmDocs) {
@@ -2191,7 +2784,8 @@ class KhatabaRepository(private val context: Context) {
             }
 
             // --- 3. Stories (أعمدة جدول stories في Supabase فقط) ---
-            val storyDocs = fetchDocs("stories")
+            val (storyDocs, sReadErr) = fetchDocs("stories")
+            if (storyDocs.isEmpty() && sReadErr.isNotBlank()) sError = sReadErr
             sFound = storyDocs.size
             val defaultExpiresIso = isoFormat.format(java.util.Date(System.currentTimeMillis() + 24L * 60L * 60L * 1000L))
             for ((docId, raw) in storyDocs) {
@@ -2238,7 +2832,8 @@ class KhatabaRepository(private val context: Context) {
             }
 
             // --- 4. Conversations (أعمدة جدول conversations في Supabase فقط) ---
-            val convDocs = fetchDocs("conversations")
+            val (convDocs, convReadErr) = fetchDocs("conversations")
+            if (convDocs.isEmpty() && convReadErr.isNotBlank()) convError = convReadErr
             convFound = convDocs.size
             for ((docId, raw) in convDocs) {
                 val id = firstNonBlankString(raw, "id", "conversation_id", "conversationId").ifBlank { docId }.trim()
@@ -2287,7 +2882,8 @@ class KhatabaRepository(private val context: Context) {
             }
 
             // --- 5. Messages (أعمدة جدول messages في Supabase فقط) ---
-            val msgDocs = fetchDocs("messages")
+            val (msgDocs, msgReadErr) = fetchDocs("messages")
+            if (msgDocs.isEmpty() && msgReadErr.isNotBlank()) msgError = msgReadErr
             msgFound = msgDocs.size
             for ((docId, raw) in msgDocs) {
                 val id = firstNonBlankString(raw, "id").ifBlank { docId }.trim()
@@ -2425,7 +3021,19 @@ class KhatabaRepository(private val context: Context) {
         if (id.isBlank()) return null
 
         val text = firstNonBlankString(data, "text", "content", "caption")
-        val photoUrl = firstNonBlankString(data, "photo_url", "photoUrl", "media_url", "mediaUrl", "image_url", "imageUrl")
+        val rawStoryStoragePath = firstNonBlankString(data, "storage_path", "storagePath")
+        val rawStoryPhoto = firstNonBlankString(data, "photo_url", "photoUrl", "media_url", "mediaUrl", "image_url", "imageUrl")
+        val photoUrl = when {
+            rawStoryPhoto.startsWith("https://", ignoreCase = true) ||
+                rawStoryPhoto.startsWith("http://", ignoreCase = true) ||
+                rawStoryPhoto.startsWith("data:image/", ignoreCase = true) -> rawStoryPhoto
+            rawStoryPhoto.startsWith("/9j/") -> "data:image/jpeg;base64,$rawStoryPhoto"
+            rawStoryPhoto.startsWith("iVBOR") -> "data:image/png;base64,$rawStoryPhoto"
+            rawStoryPhoto.startsWith("UklGR") -> "data:image/webp;base64,$rawStoryPhoto"
+            rawStoryPhoto.contains("/") -> MediaManager.buildPublicUrlFromStoragePath(rawStoryPhoto)
+            rawStoryStoragePath.isNotBlank() -> MediaManager.buildPublicUrlFromStoragePath(rawStoryStoragePath)
+            else -> rawStoryPhoto
+        }
         if (text.isBlank() && photoUrl.isBlank()) return null
 
         val viewersList = mutableListOf<String>()
@@ -2611,28 +3219,7 @@ class KhatabaRepository(private val context: Context) {
             var savedToSupabase = false
             var supabaseError: Throwable? = null
             try {
-                val supaJson = JSONObject()
-                    .put("id", finalProfile.id)
-                    .put("owner_id", finalProfile.ownerId.ifBlank { "admin" })
-                    .put("name", finalProfile.name.ifBlank { "عضو #${finalProfile.id}" })
-                    .put("age", finalProfile.age.coerceIn(18, 90))
-                    .put("country", finalProfile.country.ifBlank { "السعودية" })
-                    .put("city", finalProfile.region.ifBlank { finalProfile.city.ifBlank { "الرياض" } })
-                    .put("marital_status", finalProfile.maritalStatus)
-                    .put("marriage_type", finalProfile.marriageType)
-                    .put("description", finalProfile.bio)
-                    .put("phone", finalProfile.whatsappNumber)
-                    .put("whatsapp", finalProfile.whatsappNumber)
-                    .put("photo_url", finalProfile.photoUrl)
-                    .put("storage_path", finalProfile.storagePath)
-                    .put("photo_privacy", finalProfile.photoPrivacy)
-                    .put("chat_only", finalProfile.chatOnly)
-                    .put("photo_visible", finalProfile.photoVisible)
-                    .put("role", finalProfile.role.ifBlank { "member" })
-                    .put("status", effectiveStatus)
-                    .put("views_count", 0)
-                    .put("created_at", finalProfile.createdAt)
-                    .put("updated_at", finalProfile.updatedAt)
+                val supaJson = buildProfileSupabaseJson(finalProfile.copy(status = effectiveStatus), now)
                 val supaRes = SupabaseClient.executeRest(
                     method = "POST",
                     table = "profiles",
@@ -2670,8 +3257,12 @@ class KhatabaRepository(private val context: Context) {
             saveLocalProfilesToPrefs()
             saveCachedRemoteProfilesToPrefs()
 
-            // حذف الصورة القديمة من Supabase Storage فقط بعد نجاح الحفظ إذا تغيرت أو أزيلت الصورة
-            if (previousStoragePath.isNotBlank() && previousStoragePath != resolvedStoragePath) {
+            // حذف الصورة القديمة من Supabase Storage فقط بعد نجاح الحفظ إذا تغيرت أو أزيلت ولم تكن من مكتبة الكتالوج المشتركة
+            if (previousStoragePath.isNotBlank() &&
+                previousStoragePath != resolvedStoragePath &&
+                !previousStoragePath.contains("/catalog/", ignoreCase = true) &&
+                !previousStoragePath.startsWith("catalog/", ignoreCase = true)
+            ) {
                 MediaManager.deleteMedia(
                     context = context,
                     storagePathOrUrl = previousStoragePath,
@@ -2709,7 +3300,10 @@ class KhatabaRepository(private val context: Context) {
             saveLocalProfilesToPrefs()
             saveCachedRemoteProfilesToPrefs()
 
-            if (oldStoragePath.isNotBlank()) {
+            if (oldStoragePath.isNotBlank() &&
+                !oldStoragePath.contains("/catalog/", ignoreCase = true) &&
+                !oldStoragePath.startsWith("catalog/", ignoreCase = true)
+            ) {
                 MediaManager.deleteMedia(
                     context = context,
                     storagePathOrUrl = oldStoragePath,
@@ -2808,6 +3402,9 @@ class KhatabaRepository(private val context: Context) {
                 query = "key=eq.$passKeyEncoded"
             )
 
+            synchronized(firestoreMatchmakersMap) {
+                firestoreMatchmakersMap.remove(cleanId)
+            }
             _matchmakers.value = _matchmakers.value.filterNot { it.cleanId == cleanId }
             saveCachedMatchmakersToPrefs()
             Unit
@@ -2872,6 +3469,49 @@ class KhatabaRepository(private val context: Context) {
         Result.failure(IllegalArgumentException("اسم المستخدم أو كلمة المرور غير صحيحة. يتم إصدار حسابات الخطابات عبر الإدارة فقط."))
     }
 
+    /**
+     * حفظ وتحديث بيانات العضو المسجّل في جدول `users` في Supabase فوراً.
+     */
+    private suspend fun upsertMemberToSupabaseUsers(
+        member: MemberAccount,
+        authType: String = "email_password"
+    ) {
+        val nowIso = currentIsoTimestamp()
+        val payload = JSONObject().apply {
+            put("id", member.id)
+            put("name", member.name)
+            put("display_name", member.name)
+            put("username", member.name)
+            put("email", member.email.lowercase(Locale.ROOT))
+            put("phone", member.phone)
+            put("gender", member.gender)
+            put("country", member.country)
+            put("region", member.region)
+            put("avatar", member.avatarUrl)
+            put("avatar_url", member.avatarUrl)
+            put("role", "member")
+            put("auth_type", authType)
+            put("is_guest", false)
+            put("email_verified", true)
+            put("created_at", member.createdAt.ifBlank { nowIso })
+            put("updated_at", nowIso)
+        }
+        SupabaseClient.executeRest(
+            method = "POST",
+            table = "users",
+            query = "on_conflict=id",
+            jsonBody = payload.toString(),
+            headers = mapOf(
+                "apikey" to SupabaseClient.supabaseAnonKey,
+                "Authorization" to "Bearer ${SupabaseClient.supabaseAnonKey}",
+                "Content-Type" to "application/json",
+                "Prefer" to "resolution=merge-duplicates,return=representation"
+            )
+        ).onFailure { err ->
+            Log.w(TAG, "upsertMemberToSupabaseUsers warning: ${err.message}")
+        }
+    }
+
     suspend fun registerMember(
         name: String,
         email: String,
@@ -2891,42 +3531,53 @@ class KhatabaRepository(private val context: Context) {
             )
         }
 
+        val nowIso = currentIsoTimestamp()
         val auth = firebaseAuth
-            ?: return@withContext Result.failure(IllegalStateException("تعذر تهيئة خدمة التحقق من البريد الإلكتروني"))
 
         try {
-            val authResult = auth.createUserWithEmailAndPassword(cleanEmail, cleanPass).await()
-            val user = authResult.user
-                ?: return@withContext Result.failure(IllegalStateException("تعذر إنشاء الحساب، يرجى المحاولة مرة أخرى"))
+            val resolvedUid: String = if (auth != null) {
+                val authResult = auth.createUserWithEmailAndPassword(cleanEmail, cleanPass).await()
+                val user = authResult.user
+                    ?: return@withContext Result.failure(IllegalStateException("تعذر إنشاء الحساب، يرجى المحاولة مرة أخرى"))
 
-            try {
-                val profileUpdates = UserProfileChangeRequest.Builder()
-                    .setDisplayName(cleanName)
-                    .build()
-                user.updateProfile(profileUpdates).await()
-            } catch (_: Exception) {}
+                runCatching {
+                    val profileUpdates = UserProfileChangeRequest.Builder()
+                        .setDisplayName(cleanName)
+                        .build()
+                    user.updateProfile(profileUpdates).await()
+                }
+                user.uid
+            } else {
+                "mem_${java.util.UUID.randomUUID().toString().replace("-", "").take(20)}"
+            }
 
-            user.sendEmailVerification().await()
-
-            val draft = MemberAccount(
-                id = user.uid,
-                serverId = user.uid,
+            // اعتماد الحساب فوراً بدون إرسال أو طلب رابط تفعيل للبريد الإلكتروني
+            val activeMember = MemberAccount(
+                id = resolvedUid,
+                serverId = resolvedUid,
                 name = cleanName,
                 email = cleanEmail,
                 phone = phone.trim(),
                 gender = gender,
                 country = country,
                 region = region,
-                emailVerified = false,
-                createdAt = currentIsoTimestamp(),
-                updatedAt = currentIsoTimestamp()
+                emailVerified = true,
+                createdAt = nowIso,
+                updatedAt = nowIso
             )
-            pendingRegistrationDraft = draft
-            savePendingDraftToPrefs(draft)
 
-            _currentMember.value = null
-            _pendingVerificationEmail.value = cleanEmail
-            Result.success(cleanEmail)
+            upsertMemberToSupabaseUsers(activeMember, authType = "email_password")
+
+            pendingRegistrationDraft = null
+            _pendingVerificationEmail.value = null
+            _currentMatchmaker.value = null
+            _isAdminLoggedIn.value = false
+            _currentMember.value = activeMember
+            saveAuthSessionsToPrefs()
+            mergeConversationsAndMessages(persistToPrefs = true)
+            fetchChatStateFromServer()
+            triggerStoreReviewPromptIfFirstTime()
+            Result.success(cleanName)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -2943,90 +3594,58 @@ class KhatabaRepository(private val context: Context) {
         }
 
         val auth = firebaseAuth
-            ?: return@withContext Result.failure(IllegalStateException("تعذر الاتصال بخدمة التحقق من الحساب"))
+            ?: return@withContext Result.failure(IllegalStateException("تعذر الاتصال بخدمة الحسابات حالياً"))
 
         try {
             val authResult = auth.signInWithEmailAndPassword(cleanEmail, cleanPass).await()
             val user = authResult.user
                 ?: return@withContext Result.failure(IllegalArgumentException("تعذر العثور على الحساب"))
 
-            user.reload().await()
-            if (!user.isEmailVerified) {
-                _currentMember.value = null
-                _pendingVerificationEmail.value = cleanEmail
-                return@withContext Result.failure(EmailNotVerifiedException(cleanEmail))
-            }
-            try {
-                user.getIdToken(true).await()
-            } catch (_: Exception) {}
+            runCatching { user.reload().await() }
+            runCatching { user.getIdToken(true).await() }
 
-            val verifiedMember = buildAndSaveVerifiedMember(
+            val activeMember = buildAndSaveVerifiedMember(
                 uid = user.uid,
                 email = cleanEmail,
                 fallbackName = user.displayName.orEmpty(),
                 webServerId = user.uid
             )
+            upsertMemberToSupabaseUsers(activeMember, authType = "email_password")
+
             _pendingVerificationEmail.value = null
             _currentMatchmaker.value = null
             _isAdminLoggedIn.value = false
-            _currentMember.value = verifiedMember
+            _currentMember.value = activeMember
             saveAuthSessionsToPrefs()
             mergeConversationsAndMessages(persistToPrefs = true)
             fetchChatStateFromServer()
             triggerStoreReviewPromptIfFirstTime()
-            Result.success(verifiedMember)
+            Result.success(activeMember)
         } catch (e: CancellationException) {
             throw e
-        } catch (e: EmailNotVerifiedException) {
-            Result.failure(e)
         } catch (e: Exception) {
             Result.failure(IllegalArgumentException(translateFirebaseAuthError(e)))
         }
     }
 
-    suspend fun resendEmailVerificationLink(): Result<Unit> = withContext(Dispatchers.IO) {
-        try {
-            val user = firebaseAuth?.currentUser
-                ?: return@withContext Result.failure(IllegalStateException("يرجى تسجيل الدخول أولاً لإعادة إرسال رابط التفعيل"))
-            user.sendEmailVerification().await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Result.failure(IllegalArgumentException("تم إرسال رابط التفعيل مؤخراً، يرجى الانتظار قليلاً أو فحص صندوق الوارد والمهمل (Spam)"))
-        }
-    }
+    suspend fun resendEmailVerificationLink(): Result<Unit> = Result.success(Unit)
 
     suspend fun checkEmailVerifiedNow(): Result<MemberAccount> = withContext(Dispatchers.IO) {
-        try {
-            val user = firebaseAuth?.currentUser
-                ?: return@withContext Result.failure(IllegalStateException("لا توجد جلسة تحقق نشطة"))
-            user.reload().await()
-            if (!user.isEmailVerified) {
-                return@withContext Result.failure(
-                    EmailNotVerifiedException(user.email ?: (_pendingVerificationEmail.value ?: ""))
-                )
-            }
-            try {
-                user.getIdToken(true).await()
-            } catch (_: Exception) {}
-
-            val email = (user.email ?: _pendingVerificationEmail.value ?: "").lowercase(Locale.ROOT)
-            val verifiedMember = buildAndSaveVerifiedMember(user.uid, email, user.displayName ?: "")
+        val current = _currentMember.value
+        if (current != null) {
             _pendingVerificationEmail.value = null
-            _currentMatchmaker.value = null
-            _isAdminLoggedIn.value = false
-            _currentMember.value = verifiedMember
-            saveAuthSessionsToPrefs()
-            mergeConversationsAndMessages(persistToPrefs = true)
-            fetchChatStateFromServer()
-            triggerStoreReviewPromptIfFirstTime()
-            Result.success(verifiedMember)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Result.failure(e)
+            return@withContext Result.success(current.copy(emailVerified = true))
         }
+        val user = firebaseAuth?.currentUser
+            ?: return@withContext Result.failure(IllegalStateException("لا توجد جلسة نشطة"))
+        val email = (user.email ?: "").lowercase(Locale.ROOT)
+        val activeMember = buildAndSaveVerifiedMember(user.uid, email, user.displayName ?: "")
+        _pendingVerificationEmail.value = null
+        _currentMatchmaker.value = null
+        _isAdminLoggedIn.value = false
+        _currentMember.value = activeMember
+        saveAuthSessionsToPrefs()
+        Result.success(activeMember)
     }
 
     fun dismissEmailVerificationModal() {
@@ -3092,6 +3711,7 @@ class KhatabaRepository(private val context: Context) {
                 webServerId = user.uid,
                 fallbackAvatarUrl = photoUrl
             )
+            upsertMemberToSupabaseUsers(verifiedMember, authType = "google")
 
             _pendingVerificationEmail.value = null
             _currentMatchmaker.value = null
@@ -3185,7 +3805,7 @@ class KhatabaRepository(private val context: Context) {
         val msg = e.message?.lowercase(Locale.ROOT) ?: ""
         return when {
             msg.contains("email address is already in use") || msg.contains("email-already-in-use") ->
-                "هذا البريد الإلكتروني مسجل بالفعل، يرجى تسجيل الدخول أو تفعيل الرابط المرسل لبريدك"
+                "هذا البريد الإلكتروني مسجل بالفعل، يرجى تسجيل الدخول مباشرة"
             msg.contains("badly formatted") || msg.contains("invalid-email") ->
                 "صيغة البريد الإلكتروني غير صحيحة"
             msg.contains("wrong-password") || msg.contains("invalid-credential") || msg.contains("invalid login credentials") ->
@@ -3259,6 +3879,7 @@ class KhatabaRepository(private val context: Context) {
         )
         _currentMember.value = verified
         saveAuthSessionsToPrefs()
+        upsertMemberToSupabaseUsers(verified, authType = "email_password")
 
         if (previousStoragePath.isNotBlank() && previousStoragePath != resolvedStoragePath) {
             MediaManager.deleteMedia(
@@ -3862,7 +4483,7 @@ class KhatabaRepository(private val context: Context) {
             viewsCount = 1,
             viewers = listOf(effectiveAuthorId),
             createdAt = nowIso,
-            expiresAtMillis = System.currentTimeMillis() + 24L * 60L * 60L * 1000L
+            expiresAtMillis = System.currentTimeMillis() + 7L * 24L * 60L * 60L * 1000L
         )
 
         var savedToSupabase = false
@@ -3883,6 +4504,7 @@ class KhatabaRepository(private val context: Context) {
                 .put("storage_path", story.storagePath)
                 .put("expires_at", expiresIso)
                 .put("views_count", story.viewsCount)
+                .put("viewers", JSONArray(story.viewers))
                 .put("created_at", story.createdAt)
             val supaRes = SupabaseClient.executeRest(
                 method = "POST",
@@ -3927,9 +4549,17 @@ class KhatabaRepository(private val context: Context) {
         Result.success(story)
     }
 
+    private fun getOrCreateGuestViewerId(): String {
+        val existing = prefs.getString("guest_story_viewer_id", "").orEmpty().trim()
+        if (existing.isNotBlank()) return existing
+        val created = "guest_${java.util.UUID.randomUUID().toString().take(12)}"
+        prefs.edit().putString("guest_story_viewer_id", created).apply()
+        return created
+    }
+
     fun incrementStoryViews(story: StoryItem) {
-        val myUid = currentAuthenticatedUserIdOrNull().orEmpty()
-        if (myUid.isBlank() || myUid == story.authorId || myUid in story.viewers) {
+        val myUid = currentAuthenticatedUserIdOrNull()?.takeIf { it.isNotBlank() } ?: getOrCreateGuestViewerId()
+        if (myUid == story.authorId || myUid in story.viewers) {
             return
         }
         val nextViewers = (story.viewers + myUid).distinct()
@@ -3953,6 +4583,7 @@ class KhatabaRepository(private val context: Context) {
                 val encodedId = URLEncoder.encode(story.id, "UTF-8")
                 val payload = JSONObject()
                     .put("views_count", updated.viewsCount)
+                    .put("viewers", JSONArray(updated.viewers))
                     .toString()
                 SupabaseClient.executeRest(
                     method = "PATCH",
@@ -4119,6 +4750,138 @@ class KhatabaRepository(private val context: Context) {
     }
 
     /**
+     * إنشاء أو فتح محادثة خاصة حقيقية مباشرة بين مستخدمين (من الدردشة المباشرة) بمعرّف موحّد:
+     * `${minOf(myId, otherId)}_${maxOf(myId, otherId)}` وحفظها في جدول `conversations` في Supabase
+     * مع حفظ `participant_ids` و`participant_names`.
+     */
+    suspend fun startOrGetDirectPrivateConversation(
+        otherUserId: String,
+        otherUserName: String,
+        otherUserRole: String = "member",
+        otherUserAvatar: String = ""
+    ): Result<ChatConversation> = withContext(Dispatchers.IO) {
+        val myId = currentChatUserIdOrNull()
+            ?: return@withContext Result.failure(IllegalStateException("يرجى تسجيل الدخول أو الدخول السريع أولاً"))
+        val myName = currentChatUserName().ifBlank { "عضو" }
+        val myEmail = currentActiveUserEmail()
+        val myPhoto = _currentMember.value?.avatarUrl.orEmpty()
+        val myRole = when {
+            _isAdminLoggedIn.value -> "admin"
+            _currentMatchmaker.value != null -> "matchmaker"
+            else -> "member"
+        }
+
+        val cleanOtherId = otherUserId.trim()
+        val cleanOtherName = otherUserName.trim().ifBlank { "عضو" }
+        if (cleanOtherId.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("تعذر تحديد معرّف المستخدم لبدء المحادثة الخاصة"))
+        }
+        if (cleanOtherId == myId || isCurrentUserIdentifier(cleanOtherId)) {
+            return@withContext Result.failure(IllegalArgumentException("لا يمكنك بدء محادثة خاصة مع نفسك"))
+        }
+
+        val minId = minOf(myId, cleanOtherId)
+        val maxId = maxOf(myId, cleanOtherId)
+        val unifiedConvId = "${minId}_${maxId}"
+        val sortedParticipants = listOf(minId, maxId)
+        val participantNamesMap = linkedMapOf(
+            myId to myName,
+            cleanOtherId to cleanOtherName
+        )
+
+        val existing = _conversations.value.firstOrNull { conv ->
+            val known = conv.allKnownConvIds()
+            unifiedConvId in known ||
+                (conv.listingCode.isBlank() &&
+                    conv.resolvedParticipantsList().toSet() == sortedParticipants.toSet())
+        }
+
+        val now = currentIsoTimestamp()
+        val targetConv = if (existing != null) {
+            val mergedNames = LinkedHashMap(existing.resolvedParticipantNamesMap()).apply {
+                put(myId, myName)
+                put(cleanOtherId, cleanOtherName)
+            }
+            existing.copy(
+                participants = sortedParticipants,
+                participantNames = mergedNames,
+                participantAName = if (isCurrentUserIdentifier(existing.participantAId)) myName else cleanOtherName,
+                participantBName = if (isCurrentUserIdentifier(existing.participantBId)) myName else cleanOtherName,
+                updatedAt = existing.updatedAt.ifBlank { now }
+            )
+        } else {
+            ChatConversation(
+                id = unifiedConvId,
+                mergedIds = setOf(unifiedConvId),
+                listingId = "",
+                listingCode = "",
+                listingTitle = "دردشة خاصة مع $cleanOtherName",
+                participants = sortedParticipants,
+                participantNames = participantNamesMap,
+                participantAId = myId,
+                participantAName = myName,
+                participantAEmail = myEmail,
+                participantARole = myRole,
+                participantAPhoto = myPhoto,
+                participantBId = cleanOtherId,
+                participantBName = cleanOtherName,
+                participantBEmail = "",
+                participantBRole = otherUserRole.ifBlank { "member" },
+                participantBPhoto = otherUserAvatar,
+                lastMessage = "",
+                lastMessageAt = now,
+                lastSenderId = "",
+                unreadCountMap = linkedMapOf(myId to 0, cleanOtherId to 0),
+                updatedAt = now,
+                createdAt = now
+            )
+        }
+
+        // حفظ أو تحديث سجل المحادثة في جدول conversations في Supabase مباشرة
+        val namesJson = JSONObject().apply {
+            for ((k, v) in targetConv.participantNames) put(k, v)
+        }
+        val supaConvPayload = JSONObject().apply {
+            put("id", targetConv.id)
+            put("participant_ids", JSONArray(sortedParticipants))
+            put("participant_names", namesJson)
+            put("participant1_id", minId)
+            put("participant2_id", maxId)
+            put("participant_a_id", targetConv.participantAId.ifBlank { myId })
+            put("participant_a_name", targetConv.participantAName.ifBlank { myName })
+            put("participant_b_id", targetConv.participantBId.ifBlank { cleanOtherId })
+            put("participant_b_name", targetConv.participantBName.ifBlank { cleanOtherName })
+            put("listing_title", targetConv.listingTitle.ifBlank { "دردشة خاصة مع $cleanOtherName" })
+            put("last_message", targetConv.lastMessage)
+            put("last_message_time", targetConv.lastMessageAt.ifBlank { now })
+            put("unread_count", targetConv.unreadCount)
+            put("created_at", targetConv.createdAt.ifBlank { now })
+            put("updated_at", now)
+        }
+
+        val upsertRes = SupabaseClient.executeRest(
+            method = "POST",
+            table = "conversations",
+            query = "on_conflict=id",
+            jsonBody = supaConvPayload.toString(),
+            headers = mapOf("Prefer" to "resolution=merge-duplicates,return=representation")
+        )
+        upsertRes.onFailure { err ->
+            Log.w(TAG, "Direct private conversation upsert warning: ${err.message}")
+        }
+
+        synchronized(localConversationsMap) {
+            localConversationsMap[targetConv.id] = targetConv
+        }
+        synchronized(apiConversationsMap) {
+            apiConversationsMap[targetConv.id] = targetConv
+        }
+        mergeConversationsAndMessages(persistToPrefs = true)
+
+        Result.success(targetConv)
+    }
+
+    /**
      * إرسال رسالة وحفظها مباشرة في جدولي conversations و messages في Supabase دون حفظ محلي صامت.
      */
     suspend fun sendChatMessage(conversationId: String, text: String): Result<ChatMessage> = withContext(Dispatchers.IO) {
@@ -4126,9 +4889,9 @@ class KhatabaRepository(private val context: Context) {
         if (cleanText.isBlank()) {
             return@withContext Result.failure(IllegalArgumentException("لا يمكن إرسال رسالة فارغة"))
         }
-        val myId = currentAuthenticatedUserIdOrNull()
+        val myId = currentChatUserIdOrNull()
             ?: return@withContext Result.failure(IllegalStateException("يرجى تسجيل الدخول لإرسال رسالة"))
-        val myName = currentActiveUserName().ifBlank { "عضو مسجل" }
+        val myName = currentChatUserName().ifBlank { "عضو مسجل" }
         val myEmail = currentActiveUserEmail()
 
         val conv = _conversations.value.firstOrNull {
@@ -4264,12 +5027,22 @@ class KhatabaRepository(private val context: Context) {
 
         // 1. الحفظ الفوري والمباشر للمحادثة والرسالة في جداول Supabase (conversations و messages) أولاً
         try {
+            val namesJson = JSONObject().apply {
+                for ((k, v) in nextParticipantNames) put(k, v)
+            }
             val supaConvJson = JSONObject()
                 .put("id", conv.id)
+                .put("participant_ids", JSONArray(nextParticipants))
+                .put("participant_names", namesJson)
                 .put("participant1_id", conv.participantAId.ifBlank { myId })
                 .put("participant2_id", conv.participantBId.ifBlank { receiverId })
+                .put("participant_a_id", conv.participantAId.ifBlank { myId })
+                .put("participant_a_name", nextParticipantNames[conv.participantAId.ifBlank { myId }] ?: myName)
+                .put("participant_b_id", conv.participantBId.ifBlank { receiverId })
+                .put("participant_b_name", nextParticipantNames[conv.participantBId.ifBlank { receiverId }] ?: receiverName)
                 .put("last_message", previewLastMsg)
                 .put("last_message_time", now)
+                .put("last_sender_id", myId)
                 .put("unread_count", nextReceiverUnread)
                 .put("created_at", conv.createdAt.ifBlank { now })
                 .put("updated_at", now)
@@ -4286,7 +5059,10 @@ class KhatabaRepository(private val context: Context) {
                 .put("id", msgId)
                 .put("conversation_id", conv.id)
                 .put("sender_id", myId)
+                .put("sender_name", myName)
                 .put("recipient_id", receiverId)
+                .put("receiver_id", receiverId)
+                .put("receiver_name", receiverName)
                 .put("text", resolvedText)
                 .put("media_url", resolvedMediaUrl)
                 .put("storage_path", resolvedStoragePath)
@@ -4339,7 +5115,7 @@ class KhatabaRepository(private val context: Context) {
     }
 
     suspend fun markConversationRead(conversationId: String) = withContext(Dispatchers.IO) {
-        val myId = currentAuthenticatedUserIdOrNull() ?: return@withContext
+        val myId = currentChatUserIdOrNull() ?: return@withContext
         val conv = _conversations.value.firstOrNull {
             it.id == conversationId || conversationId in it.allKnownConvIds()
         } ?: return@withContext
@@ -4404,7 +5180,7 @@ class KhatabaRepository(private val context: Context) {
 
     suspend fun toggleBlockConversation(conversationId: String): Result<Boolean> = withContext(Dispatchers.IO) {
         runCatching {
-            val myId = currentAuthenticatedUserIdOrNull()
+            val myId = currentChatUserIdOrNull()
                 ?: throw IllegalStateException("يرجى تسجيل الدخول لإدارة الحظر")
             val conv = _conversations.value.firstOrNull {
                 it.id == conversationId || conversationId in it.allKnownConvIds()
@@ -4603,12 +5379,14 @@ class KhatabaRepository(private val context: Context) {
         if (!savedMemberJson.isNullOrBlank()) {
             try {
                 val m = JSONObject(savedMemberJson)
-                if (m.optBoolean("emailVerified", false)) {
+                val savedId = m.optString("id").trim()
+                val savedEmail = m.optString("email").trim()
+                if (savedId.isNotBlank() || savedEmail.isNotBlank()) {
                     _currentMember.value = MemberAccount(
-                        id = m.optString("id"),
-                        serverId = m.optString("serverId", m.optString("id")),
+                        id = savedId,
+                        serverId = m.optString("serverId", savedId),
                         name = m.optString("name"),
-                        email = m.optString("email"),
+                        email = savedEmail,
                         phone = m.optString("phone"),
                         gender = m.optString("gender", "male"),
                         country = m.optString("country", "السعودية"),
@@ -4776,8 +5554,8 @@ class KhatabaRepository(private val context: Context) {
             editor.remove("admin_session_uid")
         }
         val mem = _currentMember.value
-        if (mem != null && mem.emailVerified) {
-            val memberJson = JSONObject(mem.toFirestoreMap()).toString()
+        if (mem != null) {
+            val memberJson = JSONObject(mem.copy(emailVerified = true).toFirestoreMap()).toString()
             editor.putString(PREF_MEMBER_SESSION, memberJson)
             editor.putString("current_member_json", memberJson)
         } else {
@@ -4799,7 +5577,7 @@ class KhatabaRepository(private val context: Context) {
         } else {
             editor.remove("current_matchmaker_json")
         }
-        editor.apply()
+        editor.commit()
     }
 
     private fun saveLocalProfilesToPrefs() {

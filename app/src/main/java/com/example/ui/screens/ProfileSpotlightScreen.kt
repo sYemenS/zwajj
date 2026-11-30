@@ -1,6 +1,10 @@
 package com.example.ui.screens
 
+import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -26,6 +30,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -62,13 +67,19 @@ fun ProfileSpotlightScreen(
     isFavorite: Boolean,
     isDarkMode: Boolean,
     canEditOrDelete: Boolean,
+    isAdmin: Boolean = false,
+    isPhotoUpdating: Boolean = false,
     onBack: () -> Unit,
     onToggleFavorite: () -> Unit,
     onOpenInternalChat: () -> Unit,
     onRequireAuthBeforeAction: (() -> Unit) -> Unit,
     onReportProfile: (String) -> Unit,
     onEditProfile: () -> Unit,
-    onDeleteProfile: () -> Unit
+    onDeleteProfile: () -> Unit,
+    onQuickChangePhoto: (Uri) -> Unit = {},
+    onRemovePhoto: () -> Unit = {},
+    onTogglePhotoPrivacy: () -> Unit = {},
+    onToggleVerification: () -> Unit = {}
 ) {
     BackHandler { onBack() }
 
@@ -76,6 +87,15 @@ fun ProfileSpotlightScreen(
     var showPhotoZoomDialog by remember { mutableStateOf(false) }
     var showPhotoPermissionModal by remember { mutableStateOf(false) }
     var showReportDialog by remember { mutableStateOf(false) }
+    var showDeleteConfirmDialog by remember { mutableStateOf(false) }
+
+    val quickPhotoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            onQuickChangePhoto(uri)
+        }
+    }
 
     val safeAvatar = profile.getSafeAvatarUrl()
     val isPublicPhoto = profile.isPublicRealPhoto && safeAvatar.isNotBlank()
@@ -268,6 +288,53 @@ fun ProfileSpotlightScreen(
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold
                             )
+                        }
+                    }
+
+                    // زر تغيير الصورة الفوري للإدارة أو صاحب الملف في الزاوية المقابلة
+                    if (canEditOrDelete) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomStart)
+                                .padding(12.dp)
+                                .clip(RoundedCornerShape(50))
+                                .background(Color(0xDD0284C7))
+                                .border(1.dp, Color.White.copy(alpha = 0.65f), RoundedCornerShape(50))
+                                .clickable(enabled = !isPhotoUpdating) {
+                                    quickPhotoPicker.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                    )
+                                }
+                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                                .testTag("spotlight_quick_change_photo_button")
+                        ) {
+                            if (isPhotoUpdating) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    CircularProgressIndicator(
+                                        color = Color.White,
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Text(
+                                        text = "جاري الرفع...",
+                                        fontFamily = CairoFontFamily,
+                                        color = Color.White,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            } else {
+                                Text(
+                                    text = "📷 تغيير الصورة",
+                                    fontFamily = CairoFontFamily,
+                                    color = Color.White,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
                         }
                     }
 
@@ -481,44 +548,154 @@ fun ProfileSpotlightScreen(
 
             if (canEditOrDelete) {
                 Spacer(modifier = Modifier.height(12.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(if (isDarkMode) Color(0xFF1D0F36) else Color(0xFFF5F3FF))
+                        .border(1.dp, KhatabaColors.RoyalGold.copy(alpha = 0.45f), RoundedCornerShape(18.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(44.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(Color(0xFF0EA5E9).copy(alpha = 0.16f))
-                            .border(1.dp, Color(0xFF0EA5E9).copy(alpha = 0.6f), RoundedCornerShape(14.dp))
-                            .clickable { onEditProfile() },
-                        contentAlignment = Alignment.Center
+                    Text(
+                        text = if (isAdmin) "🛡️ تحكم الإدارة الكامل بهذا الطلب" else "⚙️ إدارة طلبك",
+                        fontFamily = CairoFontFamily,
+                        color = if (isDarkMode) KhatabaColors.SoftGold else KhatabaColors.MagicPurple,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Text(
-                            text = "✏️ تعديل الملف",
-                            fontFamily = CairoFontFamily,
-                            color = if (isDarkMode) Color(0xFF7DD3FC) else Color(0xFF0369A1),
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.Bold
-                        )
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(42.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color(0xFF0284C7).copy(alpha = 0.2f))
+                                .border(1.dp, Color(0xFF38BDF8).copy(alpha = 0.65f), RoundedCornerShape(12.dp))
+                                .clickable(enabled = !isPhotoUpdating) {
+                                    quickPhotoPicker.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                    )
+                                }
+                                .testTag("spotlight_bar_change_photo_button"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = if (isPhotoUpdating) "جاري رفع الصورة..." else "📷 تغيير الصورة",
+                                fontFamily = CairoFontFamily,
+                                color = if (isDarkMode) Color(0xFF7DD3FC) else Color(0xFF0369A1),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(42.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color(0xFF7C3AED).copy(alpha = 0.2f))
+                                .border(1.dp, Color(0xFFA78BFA).copy(alpha = 0.65f), RoundedCornerShape(12.dp))
+                                .clickable { onEditProfile() }
+                                .testTag("spotlight_edit_profile_button"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "✏️ تعديل كامل",
+                                fontFamily = CairoFontFamily,
+                                color = if (isDarkMode) Color(0xFFDDD6FE) else Color(0xFF5B21B6),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+
+                    if (isAdmin) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(38.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color(0xFFF59E0B).copy(alpha = 0.16f))
+                                    .border(1.dp, Color(0xFFF59E0B).copy(alpha = 0.55f), RoundedCornerShape(12.dp))
+                                    .clickable { onTogglePhotoPrivacy() },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = if (profile.photoPrivacy == "hidden") "🖼️ إظهار الصورة" else "🔒 تمويه الصورة",
+                                    fontFamily = CairoFontFamily,
+                                    color = if (isDarkMode) Color(0xFFFCD34D) else Color(0xFFB45309),
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+
+                            if (safeAvatar.isNotBlank()) {
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(38.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(Color(0xFF94A3B8).copy(alpha = 0.16f))
+                                        .border(1.dp, Color(0xFF94A3B8).copy(alpha = 0.5f), RoundedCornerShape(12.dp))
+                                        .clickable(enabled = !isPhotoUpdating) { onRemovePhoto() },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = "🚫 إزالة الصورة",
+                                        fontFamily = CairoFontFamily,
+                                        color = if (isDarkMode) Color(0xFFE2E8F0) else Color(0xFF334155),
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(38.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(Color(0xFF10B981).copy(alpha = 0.16f))
+                                        .border(1.dp, Color(0xFF10B981).copy(alpha = 0.55f), RoundedCornerShape(12.dp))
+                                        .clickable { onToggleVerification() },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = if (profile.isVerified) "إلغاء التوثيق" else "✓ توثيق",
+                                        fontFamily = CairoFontFamily,
+                                        color = Color(0xFF34D399),
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
                     }
 
                     Box(
                         modifier = Modifier
-                            .weight(1f)
-                            .height(44.dp)
-                            .clip(RoundedCornerShape(14.dp))
+                            .fillMaxWidth()
+                            .height(40.dp)
+                            .clip(RoundedCornerShape(12.dp))
                             .background(Color(0xFFEF4444).copy(alpha = 0.16f))
-                            .border(1.dp, Color(0xFFEF4444).copy(alpha = 0.6f), RoundedCornerShape(14.dp))
-                            .clickable { onDeleteProfile() },
+                            .border(1.dp, Color(0xFFEF4444).copy(alpha = 0.6f), RoundedCornerShape(12.dp))
+                            .clickable { showDeleteConfirmDialog = true }
+                            .testTag("spotlight_delete_profile_button"),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = "🗑️ حذف الملف",
+                            text = "🗑️ حذف الطلب نهائياً",
                             fontFamily = CairoFontFamily,
                             color = Color(0xFFEF4444),
-                            fontSize = 12.5.sp,
+                            fontSize = 12.sp,
                             fontWeight = FontWeight.Bold
                         )
                     }
@@ -575,9 +752,7 @@ fun ProfileSpotlightScreen(
                             .clip(RoundedCornerShape(14.dp))
                             .background(KhatabaColors.WhatsappGreen)
                             .clickable {
-                                onRequireAuthBeforeAction {
-                                    ExternalActions.openWhatsAppForProfileInquiry(context, profile)
-                                }
+                                ExternalActions.openWhatsAppForProfileInquiry(context, profile)
                             }
                             .testTag("spotlight_whatsapp_button"),
                         contentAlignment = Alignment.Center
@@ -698,6 +873,39 @@ fun ProfileSpotlightScreen(
                 }
             }
         }
+    }
+
+    if (showDeleteConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = { showDeleteConfirmDialog = false },
+            containerColor = Color(0xFF170B2C),
+            title = {
+                Text("🗑️ حذف الطلب #${profile.id}", fontFamily = CairoFontFamily, color = Color(0xFFFCA5A5), fontWeight = FontWeight.Bold)
+            },
+            text = {
+                Text(
+                    "هل تريد حذف الطلب #${profile.id} (${profile.name}) نهائياً من قاعدة البيانات؟",
+                    fontFamily = TajawalFontFamily,
+                    color = Color(0xFFE2E8F0)
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showDeleteConfirmDialog = false
+                        onDeleteProfile()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444))
+                ) {
+                    Text("تأكيد الحذف", fontFamily = CairoFontFamily, color = Color.White, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteConfirmDialog = false }) {
+                    Text("إلغاء", fontFamily = CairoFontFamily, color = Color.White)
+                }
+            }
+        )
     }
 
     if (showReportDialog) {

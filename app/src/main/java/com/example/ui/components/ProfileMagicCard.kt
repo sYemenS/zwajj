@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -43,10 +44,15 @@ import com.example.ui.theme.TajawalFontFamily
 fun ProfileMagicCard(
     profile: MarriageProfile,
     isFavorite: Boolean,
+    isAdmin: Boolean = false,
+    isPhotoUpdating: Boolean = false,
     onCardClick: () -> Unit,
     onFavoriteClick: () -> Unit,
     onMessageClick: () -> Unit,
-    onWhatsAppClick: () -> Unit
+    onWhatsAppClick: () -> Unit,
+    onAdminChangePhoto: () -> Unit = {},
+    onAdminEditClick: () -> Unit = {},
+    onAdminDeleteClick: () -> Unit = {}
 ) {
     val isMatchmakerRequest = profile.isMatchmakerSupervised
     val borderColor = when {
@@ -166,20 +172,69 @@ fun ProfileMagicCard(
                     )
                 }
 
-                Box(
-                    modifier = Modifier
-                        .size(30.dp)
-                        .clip(CircleShape)
-                        .background(Color(0x99120723))
-                        .border(0.8.dp, Color.White.copy(alpha = 0.22f), CircleShape)
-                        .clickable { onFavoriteClick() }
-                        .testTag("fav_btn_${profile.id}"),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = if (isFavorite) "💖" else "🤍",
-                        fontSize = 13.sp
-                    )
+                if (isAdmin) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Box(
+                            modifier = Modifier
+                                .size(28.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xDD0284C7))
+                                .border(0.8.dp, Color.White.copy(alpha = 0.65f), CircleShape)
+                                .clickable(enabled = !isPhotoUpdating) { onAdminChangePhoto() }
+                                .testTag("admin_card_photo_btn_${profile.id}"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (isPhotoUpdating) {
+                                CircularProgressIndicator(
+                                    color = Color.White,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            } else {
+                                Text(text = "📷", fontSize = 12.sp)
+                            }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(28.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xDD7C3AED))
+                                .border(0.8.dp, Color.White.copy(alpha = 0.65f), CircleShape)
+                                .clickable { onAdminEditClick() }
+                                .testTag("admin_card_edit_btn_${profile.id}"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(text = "✏️", fontSize = 12.sp)
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(28.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xDDEF4444))
+                                .border(0.8.dp, Color.White.copy(alpha = 0.65f), CircleShape)
+                                .clickable { onAdminDeleteClick() }
+                                .testTag("admin_card_delete_btn_${profile.id}"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(text = "🗑️", fontSize = 11.5.sp)
+                        }
+                    }
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .size(30.dp)
+                            .clip(CircleShape)
+                            .background(Color(0x99120723))
+                            .border(0.8.dp, Color.White.copy(alpha = 0.22f), CircleShape)
+                            .clickable { onFavoriteClick() }
+                            .testTag("fav_btn_${profile.id}"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (isFavorite) "💖" else "🤍",
+                            fontSize = 13.sp
+                        )
+                    }
                 }
             }
 

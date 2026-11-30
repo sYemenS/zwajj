@@ -6,15 +6,20 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.ImageUtils
 import com.example.data.KhatabaRepository
+import com.example.data.LiveChatRepository
 import com.example.model.AdminPlatformSettings
 import com.example.model.AdminReportItem
 import com.example.model.AppNotificationItem
 import com.example.model.ChatConversation
+import com.example.model.LIVE_CHAT_LINK_FORBIDDEN_MESSAGE
+import com.example.model.LiveChatMessage
 import com.example.model.MarriageProfile
 import com.example.model.MatchmakerAccount
 import com.example.model.MemberAccount
+import com.example.model.QuickGuestSession
 import com.example.model.StoryItem
 import com.example.model.compareProfilesByTrendAndPhoto
+import com.example.model.containsForbiddenLiveChatLink
 import com.example.model.currentIsoTimestamp
 import com.example.model.generateSixDigitProfileId
 import com.example.model.getCountryDialCode
@@ -29,6 +34,7 @@ import kotlinx.coroutines.launch
 enum class BottomNavTab {
     OFFERS,
     MATCHMAKERS,
+    LIVE_CHAT,
     ADD,
     MESSAGES,
     ACCOUNT
@@ -45,6 +51,7 @@ enum class HeaderQuickTab {
 class KhatabaViewModel(application: Application) : AndroidViewModel(application) {
 
     val repository = KhatabaRepository(application.applicationContext)
+    val liveChatRepository = LiveChatRepository(application.applicationContext)
 
     val profiles: StateFlow<List<MarriageProfile>> = repository.profiles
     val matchmakers: StateFlow<List<MatchmakerAccount>> = repository.matchmakers
@@ -66,7 +73,36 @@ class KhatabaViewModel(application: Application) : AndroidViewModel(application)
     val isRefreshing: StateFlow<Boolean> = repository.isRefreshing
     val lastSyncError: StateFlow<String?> = repository.lastSyncError
 
+    // حالة الدردشة المباشرة والدخول السريع
+    val quickGuestSession: StateFlow<QuickGuestSession?> = liveChatRepository.quickGuestSession
+    val isLiveChatLoading: StateFlow<Boolean> = liveChatRepository.isLoading
+    val liveChatError: StateFlow<String?> = liveChatRepository.lastError
+    val quickBannerDismissed: StateFlow<Boolean> = liveChatRepository.quickBannerDismissed
+
+    private val _showQuickLoginDialog = MutableStateFlow(false)
+    val showQuickLoginDialog: StateFlow<Boolean> = _showQuickLoginDialog.asStateFlow()
+
+    private val _isQuickLoginSubmitting = MutableStateFlow(false)
+    val isQuickLoginSubmitting: StateFlow<Boolean> = _isQuickLoginSubmitting.asStateFlow()
+
+    private val _isLiveChatSending = MutableStateFlow(false)
+    val isLiveChatSending: StateFlow<Boolean> = _isLiveChatSending.asStateFlow()
+
+    private val _liveChatSnackbarMessage = MutableStateFlow<String?>(null)
+    val liveChatSnackbarMessage: StateFlow<String?> = _liveChatSnackbarMessage.asStateFlow()
+
+    private var pendingPrivateChatTarget: LiveChatMessage? = null
+
+    val liveChatMessages: StateFlow<List<LiveChatMessage>> = combine(
+        liveChatRepository.messages,
+        liveChatRepository.blockedUserIds
+    ) { allMessages, blockedIds ->
+        if (blockedIds.isEmpty()) allMessages
+        else allMessages.filterNot { it.senderId.isNotBlank() && it.senderId in blockedIds }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
     init {
+        liveChatRepository.reloadQuickGuestSession()
         repository.ensureInitialSupabaseSyncStarted()
     }
 
@@ -89,6 +125,10 @@ class KhatabaViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun migrateFirestoreDataToSupabase() {
+        if (!isAdminLoggedIn.value) {
+            showToast("أداة الترحيل متاحة داخل لوحة الإدارة فقط 🔒")
+            return
+        }
         if (_isMigratingToSupabase.value) return
         viewModelScope.launch {
             _isMigratingToSupabase.value = true
@@ -159,6 +199,9 @@ class KhatabaViewModel(application: Application) : AndroidViewModel(application)
     // نافذة تنبيه منع غير المسجلين (الزوار) من الدردشة أو التواصل أو إضافة الطلبات
     private val _showAuthGateModal = MutableStateFlow(false)
     val showAuthGateModal: StateFlow<Boolean> = _showAuthGateModal.asStateFlow()
+
+    private val _updatingPhotoProfileId = MutableStateFlow<String?>(null)
+    val updatingPhotoProfileId: StateFlow<String?> = _updatingPhotoProfileId.asStateFlow()
 
     private val _toastMessage = MutableStateFlow<String?>(null)
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
@@ -343,6 +386,18 @@ class KhatabaViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    /**
+     * يتحقق من وجود هوية دردشة (حساب مسجّل أو اسم «دخول سريع» محفوظ).
+     * يُستخدم لقسم المراسلات الخاصة حتى يتمكن مستخدمو الدخول السريع أيضاً من استقبال وإرسال الرسائل الخاصة.
+     */
+    fun requireChatIdentityThen(onAuthorized: () -> Unit) {
+        if (repository.hasChatIdentity()) {
+            onAuthorized()
+        } else {
+            _showQuickLoginDialog.value = true
+        }
+    }
+
     fun dismissAuthGateModal() {
         _showAuthGateModal.value = false
     }
@@ -368,11 +423,23 @@ class KhatabaViewModel(application: Application) : AndroidViewModel(application)
             return
         }
         if (tab == BottomNavTab.MESSAGES) {
-            requireVerifiedAuthThen {
+            if (repository.hasChatIdentity()) {
                 _selectedProfileForSpotlight.value = null
                 _activeBottomTab.value = BottomNavTab.MESSAGES
                 repository.triggerImmediateChatSync()
+            } else {
+                _showAuthGateModal.value = true
             }
+            return
+        }
+        if (tab == BottomNavTab.LIVE_CHAT) {
+            _activeConversationId.value = null
+            _selectedProfileForSpotlight.value = null
+            _activeBottomTab.value = BottomNavTab.LIVE_CHAT
+            if (!hasLiveChatIdentity()) {
+                _showQuickLoginDialog.value = true
+            }
+            refreshLiveChatMessages(silent = false)
             return
         }
         _activeConversationId.value = null
@@ -461,7 +528,7 @@ class KhatabaViewModel(application: Application) : AndroidViewModel(application)
                     val res = repository.publishStory(text, photoBase64, country)
                     res.onSuccess {
                         onSuccess()
-                        showToast("تم نشر قصتك بنجاح ✨")
+                        showToast("تم نشر القصة بنجاح وظهرت الآن لجميع الزوار والأعضاء ✨")
                     }.onFailure { err ->
                         showToast(err.message ?: "يرجى كتابة نص الحالة أو إرفاق صورة")
                     }
@@ -596,7 +663,7 @@ class KhatabaViewModel(application: Application) : AndroidViewModel(application)
             _activeConversationId.value = null
             return
         }
-        requireVerifiedAuthThen {
+        requireChatIdentityThen {
             _activeConversationId.value = conversationId
             viewModelScope.launch {
                 repository.markConversationRead(conversationId)
@@ -618,7 +685,7 @@ class KhatabaViewModel(application: Application) : AndroidViewModel(application)
     private val chatSendGuard = com.example.interactions.SafeSubmitGuard()
 
     fun sendChatMessage(conversationId: String, text: String) {
-        requireVerifiedAuthThen {
+        requireChatIdentityThen {
             viewModelScope.launch {
                 chatSendGuard.execute {
                     repository.sendChatMessage(conversationId, text)
@@ -776,9 +843,89 @@ class KhatabaViewModel(application: Application) : AndroidViewModel(application)
                         if (_selectedProfileForSpotlight.value?.id == savedProfile.id) {
                             _selectedProfileForSpotlight.value = savedProfile
                         }
-                        showToast("تم نشر وحفظ الطلب رقم #${savedProfile.id} ومزامنته لحظياً مع الموقع ✨")
+                        showToast(
+                            if (existingProfile != null) "تم حفظ تعديلات الطلب #${savedProfile.id} في Supabase بنجاح ✓"
+                            else "تم حفظ ونشر الطلب #${savedProfile.id} للجميع بنجاح ✨"
+                        )
                     }.onFailure { err ->
                         showToast(err.message ?: "تعذر نشر الطلب الآن، يرجى التحقق من اتصال الإنترنت والمحاولة مرة أخرى")
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * تغيير صورة أي طلب مباشرة (للإدارة أو لصاحب الطلب) ورفعها إلى Supabase Storage وتحديث السجل في Supabase فوراً.
+     */
+    fun replaceProfilePhotoDirect(profile: MarriageProfile, imageUri: Uri) {
+        requireVerifiedAuthThen {
+            viewModelScope.launch {
+                _updatingPhotoProfileId.value = profile.id
+                try {
+                    val uploadRes = repository.uploadMediaUriToStorage(imageUri, category = "profile")
+                    val uploaded = uploadRes.getOrElse { err ->
+                        showToast("فشل رفع الصورة الجديدة: ${err.localizedMessage ?: "يرجى المحاولة مرة أخرى"}")
+                        return@launch
+                    }
+                    val updatedProfile = profile.copy(
+                        photoUrl = uploaded.downloadUrl,
+                        storagePath = uploaded.storagePath,
+                        photoMimeType = uploaded.mimeType,
+                        photoSizeBytes = uploaded.sizeBytes,
+                        avatar = uploaded.downloadUrl,
+                        photoPrivacy = "public",
+                        photoVisible = true,
+                        updatedAt = currentIsoTimestamp()
+                    )
+                    repository.saveOrUpdateProfile(updatedProfile)
+                        .onSuccess { saved ->
+                            if (_selectedProfileForSpotlight.value?.id == saved.id) {
+                                _selectedProfileForSpotlight.value = saved
+                            }
+                            showToast("تم تغيير وحفظ صورة الطلب #${saved.id} بنجاح 📸✓")
+                        }
+                        .onFailure { err ->
+                            showToast(err.message ?: "تعذر حفظ الصورة الجديدة في Supabase")
+                        }
+                } finally {
+                    if (_updatingPhotoProfileId.value == profile.id) {
+                        _updatingPhotoProfileId.value = null
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * إزالة صورة أي طلب نهائياً من Supabase (للإدارة أو لصاحب الطلب).
+     */
+    fun removeProfilePhotoDirect(profile: MarriageProfile) {
+        requireVerifiedAuthThen {
+            viewModelScope.launch {
+                _updatingPhotoProfileId.value = profile.id
+                try {
+                    val updatedProfile = profile.copy(
+                        photoUrl = "",
+                        storagePath = "",
+                        avatar = "",
+                        photoPrivacy = "public",
+                        photoVisible = false,
+                        updatedAt = currentIsoTimestamp()
+                    )
+                    repository.saveOrUpdateProfile(updatedProfile)
+                        .onSuccess { saved ->
+                            if (_selectedProfileForSpotlight.value?.id == saved.id) {
+                                _selectedProfileForSpotlight.value = saved
+                            }
+                            showToast("تمت إزالة صورة الطلب #${saved.id} وحفظ التعديل ✓")
+                        }
+                        .onFailure { err ->
+                            showToast(err.message ?: "تعذر إزالة الصورة من Supabase")
+                        }
+                } finally {
+                    if (_updatingPhotoProfileId.value == profile.id) {
+                        _updatingPhotoProfileId.value = null
                     }
                 }
             }
@@ -1024,6 +1171,240 @@ class KhatabaViewModel(application: Application) : AndroidViewModel(application)
                 }
                 .onFailure { showToast(it.message ?: "تعذر تحديث كلمة المرور") }
         }
+    }
+
+    // =========================================================================
+    // قسم الدردشة المباشرة (public_chat_messages) والدخول السريع (users)
+    // =========================================================================
+
+    fun hasLiveChatIdentity(): Boolean {
+        return currentMember.value != null ||
+            currentMatchmaker.value != null ||
+            isAdminLoggedIn.value ||
+            liveChatRepository.hasSavedQuickGuestSession()
+    }
+
+    fun isUsingQuickGuestOnly(): Boolean {
+        return currentMember.value == null &&
+            currentMatchmaker.value == null &&
+            !isAdminLoggedIn.value &&
+            liveChatRepository.hasSavedQuickGuestSession()
+    }
+
+    fun resolveLiveChatSenderIdentity(): Triple<String, String, String> {
+        val member = currentMember.value
+        val matchmaker = currentMatchmaker.value
+        val quick = quickGuestSession.value ?: liveChatRepository.reloadQuickGuestSession()
+        return when {
+            isAdminLoggedIn.value -> Triple(
+                repository.currentAuthenticatedUserIdOrNull() ?: "admin_official",
+                "إدارة المنصة",
+                "admin"
+            )
+            matchmaker != null -> Triple(
+                "mm_${matchmaker.cleanId}",
+                matchmaker.displayName.ifBlank { matchmaker.cleanId },
+                "matchmaker"
+            )
+            member != null -> Triple(
+                member.id,
+                member.name.ifBlank { "عضو" },
+                "member"
+            )
+            quick != null -> Triple(
+                quick.userId,
+                quick.displayName,
+                "member"
+            )
+            else -> Triple("", "", "member")
+        }
+    }
+
+    fun clearLiveChatSnackbar() {
+        _liveChatSnackbarMessage.value = null
+    }
+
+    fun showLiveChatSnackbar(message: String) {
+        _liveChatSnackbarMessage.value = message
+    }
+
+    fun openQuickLoginDialog() {
+        if (!hasLiveChatIdentity()) {
+            _showQuickLoginDialog.value = true
+        }
+    }
+
+    fun dismissQuickLoginDialog() {
+        _showQuickLoginDialog.value = false
+        pendingPrivateChatTarget = null
+    }
+
+    fun submitQuickLogin(displayName: String) {
+        if (_isQuickLoginSubmitting.value) return
+        viewModelScope.launch {
+            _isQuickLoginSubmitting.value = true
+            try {
+                liveChatRepository.registerQuickGuest(displayName)
+                    .onSuccess { session ->
+                        _showQuickLoginDialog.value = false
+                        showToast("أهلاً بك ${session.displayName} في الدردشة المباشرة ✨")
+                        liveChatRepository.syncBlockedUsersFromSupabase(session.userId)
+                        repository.mergeConversationsAndMessages(persistToPrefs = false)
+                        repository.fetchChatStateFromServer()
+                        val pendingTarget = pendingPrivateChatTarget
+                        pendingPrivateChatTarget = null
+                        if (pendingTarget != null) {
+                            startPrivateChatFromLiveChat(pendingTarget)
+                        }
+                    }
+                    .onFailure { err ->
+                        showLiveChatSnackbar(err.message ?: "يرجى كتابة اسم مستعار من حرفين على الأقل")
+                    }
+            } finally {
+                _isQuickLoginSubmitting.value = false
+            }
+        }
+    }
+
+    /**
+     * فتح أو إنشاء محادثة خاصة فورية مع أي مشارك من الدردشة المباشرة داخل قسم «المراسلات»
+     * وحفظها فعلياً في جدول `conversations` في Supabase.
+     * إذا لم يكن للمستخدم الحالي هوية بعد، تُفتح نافذة «دخول سريع» أولاً ثم تُكمل الفتح تلقائياً.
+     */
+    fun startPrivateChatFromLiveChat(message: LiveChatMessage) {
+        if (!hasLiveChatIdentity()) {
+            pendingPrivateChatTarget = message
+            _showQuickLoginDialog.value = true
+            return
+        }
+        viewModelScope.launch {
+            repository.startOrGetDirectPrivateConversation(
+                otherUserId = message.senderId,
+                otherUserName = message.senderName,
+                otherUserRole = message.normalizedRole,
+                otherUserAvatar = message.senderAvatar
+            ).onSuccess { conv ->
+                _selectedProfileForSpotlight.value = null
+                _activeConversationId.value = conv.id
+                _activeBottomTab.value = BottomNavTab.MESSAGES
+                repository.fetchChatStateFromServer()
+            }.onFailure { err ->
+                showLiveChatSnackbar(err.message ?: "تعذر فتح المحادثة الخاصة، يرجى المحاولة مرة أخرى")
+            }
+        }
+    }
+
+    fun refreshLiveChatMessages(silent: Boolean = false) {
+        viewModelScope.launch {
+            val (senderId, _, _) = resolveLiveChatSenderIdentity()
+            if (senderId.isNotBlank() && !silent) {
+                liveChatRepository.syncBlockedUsersFromSupabase(senderId)
+            }
+            liveChatRepository.fetchPublicChatMessages(limit = 50, silent = silent)
+        }
+    }
+
+    fun sendLiveChatMessage(
+        content: String,
+        replyTo: LiveChatMessage?,
+        onSent: () -> Unit
+    ) {
+        if (!hasLiveChatIdentity()) {
+            _showQuickLoginDialog.value = true
+            return
+        }
+        if (_isLiveChatSending.value) return
+
+        val cleanText = content.trim()
+        if (cleanText.isBlank()) return
+
+        if (containsForbiddenLiveChatLink(cleanText)) {
+            showLiveChatSnackbar(LIVE_CHAT_LINK_FORBIDDEN_MESSAGE)
+            return
+        }
+
+        viewModelScope.launch {
+            _isLiveChatSending.value = true
+            try {
+                val (senderId, senderName, senderRole) = resolveLiveChatSenderIdentity()
+                val member = currentMember.value
+                val matchmaker = currentMatchmaker.value
+                val senderAvatar = member?.avatarUrl.orEmpty()
+                val senderGender = member?.gender.orEmpty().ifBlank {
+                    if (matchmaker != null) "female" else ""
+                }
+                val senderCountry = member?.country.orEmpty()
+
+                liveChatRepository.sendMessage(
+                    senderId = senderId,
+                    senderName = senderName,
+                    senderRole = senderRole,
+                    senderAvatar = senderAvatar,
+                    senderGender = senderGender,
+                    senderCountry = senderCountry,
+                    text = cleanText,
+                    replyTo = replyTo
+                ).onSuccess {
+                    onSent()
+                }.onFailure { err ->
+                    showLiveChatSnackbar(err.message ?: "تعذر إرسال الرسالة، يرجى التحقق من الإنترنت")
+                }
+            } finally {
+                _isLiveChatSending.value = false
+            }
+        }
+    }
+
+    fun reportLiveChatMessage(message: LiveChatMessage, reason: String) {
+        viewModelScope.launch {
+            val (reporterId, reporterName, _) = resolveLiveChatSenderIdentity()
+            liveChatRepository.submitBlockOrReport(
+                reporterId = reporterId,
+                reporterName = reporterName,
+                targetMessage = message,
+                actionType = "report",
+                reason = reason
+            ).onSuccess {
+                showLiveChatSnackbar("تم إرسال البلاغ بنجاح وحفظه للمراجعة ✓")
+            }.onFailure { err ->
+                showLiveChatSnackbar(err.message ?: "تعذر حفظ البلاغ، يرجى المحاولة مرة أخرى")
+            }
+        }
+    }
+
+    fun blockLiveChatUser(message: LiveChatMessage) {
+        viewModelScope.launch {
+            val (reporterId, reporterName, _) = resolveLiveChatSenderIdentity()
+            liveChatRepository.submitBlockOrReport(
+                reporterId = reporterId,
+                reporterName = reporterName,
+                targetMessage = message,
+                actionType = "block",
+                reason = "حظر مستخدم من الدردشة المباشرة"
+            ).onSuccess {
+                showLiveChatSnackbar("تم حظر ${message.senderName} وإخفاء جميع رسائله 🚫")
+            }.onFailure { err ->
+                showLiveChatSnackbar("تم إخفاء رسائل ${message.senderName} محلياً (${err.message ?: "تحقق من الشبكة"})")
+            }
+        }
+    }
+
+    fun deleteLiveChatMessageAdmin(messageId: String) {
+        if (!isAdminLoggedIn.value) return
+        viewModelScope.launch {
+            liveChatRepository.deleteMessageAdmin(messageId)
+                .onSuccess { showLiveChatSnackbar("تم حذف الرسالة من الدردشة المباشرة ✓") }
+                .onFailure { err -> showLiveChatSnackbar(err.message ?: "تعذر حذف الرسالة") }
+        }
+    }
+
+    fun dismissQuickLoginBanner() {
+        liveChatRepository.dismissQuickBanner()
+    }
+
+    fun goToAccountFromLiveChat() {
+        _requestedPortalTab.value = "member"
+        _activeBottomTab.value = BottomNavTab.ACCOUNT
     }
 }
 

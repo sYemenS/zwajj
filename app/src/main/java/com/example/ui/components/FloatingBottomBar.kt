@@ -18,6 +18,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Forum
+import androidx.compose.material.icons.rounded.Forum
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -26,6 +30,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -54,7 +59,7 @@ fun FloatingBottomBar(
         modifier = modifier
             .fillMaxWidth()
             .navigationBarsPadding()
-            .padding(horizontal = 14.dp, vertical = 8.dp),
+            .padding(horizontal = 10.dp, vertical = 8.dp),
         contentAlignment = Alignment.BottomCenter
     ) {
         Row(
@@ -69,7 +74,7 @@ fun FloatingBottomBar(
                     color = barBorder,
                     shape = RoundedCornerShape(24.dp)
                 )
-                .padding(horizontal = 6.dp),
+                .padding(horizontal = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceAround
         ) {
@@ -83,7 +88,7 @@ fun FloatingBottomBar(
                 isDarkMode = isDarkMode,
                 onClick = { onSelectTab(BottomNavTab.OFFERS) },
                 tag = "nav_offers_tab",
-                modifier = Modifier.weight(1f)
+                modifier = Modifier.weight(0.95f)
             )
 
             // (2) الخطابات
@@ -96,17 +101,32 @@ fun FloatingBottomBar(
                 isDarkMode = isDarkMode,
                 onClick = { onSelectTab(BottomNavTab.MATCHMAKERS) },
                 tag = "nav_matchmakers_tab",
-                modifier = Modifier.weight(1f)
+                modifier = Modifier.weight(0.95f)
             )
 
-            // (3) زر إضافة طلب في المنتصف بتصميم متناسق وغير ضخم
+            // (3) دردشة مباشرة (مباشرة بجانب الخطابات، متاحة للجميع والزوار)
+            BottomNavItem(
+                emoji = null,
+                iconVector = if (activeTab == BottomNavTab.LIVE_CHAT) Icons.Rounded.Forum else Icons.Outlined.Forum,
+                showLiveDot = true,
+                label = "دردشة مباشرة",
+                selected = activeTab == BottomNavTab.LIVE_CHAT,
+                badgeCount = 0,
+                inactiveTextColor = inactiveText,
+                isDarkMode = isDarkMode,
+                onClick = { onSelectTab(BottomNavTab.LIVE_CHAT) },
+                tag = "nav_live_chat_tab",
+                modifier = Modifier.weight(1.22f)
+            )
+
+            // (4) زر إضافة طلب بتصميم متناسق وغير ضخم
             Box(
-                modifier = Modifier.weight(0.95f),
+                modifier = Modifier.weight(0.78f),
                 contentAlignment = Alignment.Center
             ) {
                 Box(
                     modifier = Modifier
-                        .size(46.dp)
+                        .size(42.dp)
                         .shadow(8.dp, CircleShape, ambientColor = KhatabaColors.MagicPurple, spotColor = KhatabaColors.MagicPurple)
                         .clip(CircleShape)
                         .background(KhatabaColors.MagicHeaderBrush)
@@ -118,13 +138,13 @@ fun FloatingBottomBar(
                     Text(
                         text = "+",
                         color = Color.White,
-                        fontSize = 24.sp,
+                        fontSize = 22.sp,
                         fontWeight = FontWeight.Bold
                     )
                 }
             }
 
-            // (4) المراسلات
+            // (5) المراسلات
             BottomNavItem(
                 emoji = "💬",
                 label = "المراسلات",
@@ -134,10 +154,10 @@ fun FloatingBottomBar(
                 isDarkMode = isDarkMode,
                 onClick = { onSelectTab(BottomNavTab.MESSAGES) },
                 tag = "nav_messages_tab",
-                modifier = Modifier.weight(1f)
+                modifier = Modifier.weight(0.95f)
             )
 
-            // (5) حسابي
+            // (6) حسابي
             BottomNavItem(
                 emoji = "👤",
                 label = "حسابي",
@@ -147,7 +167,7 @@ fun FloatingBottomBar(
                 isDarkMode = isDarkMode,
                 onClick = { onSelectTab(BottomNavTab.ACCOUNT) },
                 tag = "nav_account_tab",
-                modifier = Modifier.weight(1f)
+                modifier = Modifier.weight(0.88f)
             )
         }
     }
@@ -155,7 +175,7 @@ fun FloatingBottomBar(
 
 @Composable
 private fun BottomNavItem(
-    emoji: String,
+    emoji: String?,
     label: String,
     selected: Boolean,
     badgeCount: Int,
@@ -163,7 +183,9 @@ private fun BottomNavItem(
     isDarkMode: Boolean,
     onClick: () -> Unit,
     tag: String,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    iconVector: ImageVector? = null,
+    showLiveDot: Boolean = false
 ) {
     val pillBg by animateColorAsState(
         targetValue = if (selected) {
@@ -184,7 +206,7 @@ private fun BottomNavItem(
 
     Box(
         modifier = modifier
-            .padding(horizontal = 2.dp)
+            .padding(horizontal = 1.dp)
             .clip(RoundedCornerShape(16.dp))
             .background(pillBg)
             .clickable { onClick() }
@@ -196,8 +218,27 @@ private fun BottomNavItem(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center
         ) {
-            Box {
-                Text(text = emoji, fontSize = if (selected) 18.sp else 16.5.sp)
+            Box(contentAlignment = Alignment.Center) {
+                if (iconVector != null) {
+                    Icon(
+                        imageVector = iconVector,
+                        contentDescription = label,
+                        tint = labelColor,
+                        modifier = Modifier.size(if (selected) 21.dp else 19.dp)
+                    )
+                } else if (!emoji.isNullOrBlank()) {
+                    Text(text = emoji, fontSize = if (selected) 17.sp else 15.5.sp)
+                }
+                if (showLiveDot) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .offset(x = (-3).dp, y = (-2).dp)
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFF10B981))
+                    )
+                }
                 if (badgeCount > 0) {
                     Box(
                         modifier = Modifier
@@ -223,7 +264,7 @@ private fun BottomNavItem(
                 text = label,
                 fontFamily = CairoFontFamily,
                 color = labelColor,
-                fontSize = 10.5.sp,
+                fontSize = 9.5.sp,
                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis

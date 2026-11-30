@@ -69,6 +69,7 @@ import com.example.ui.components.ProfilePhotoView
 import com.example.ui.theme.CairoFontFamily
 import com.example.ui.theme.KhatabaColors
 import com.example.ui.theme.TajawalFontFamily
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
 
@@ -92,6 +93,15 @@ fun MessagesScreen(
     onOpenListingCard: (String) -> Unit,
     onRetrySync: () -> Unit = {}
 ) {
+    // تحديث تلقائي كل 5 ثوانٍ أثناء فتح شاشة المراسلات أو المحادثة الخاصة
+    LaunchedEffect(activeConversationId) {
+        onRetrySync()
+        while (true) {
+            delay(5000L)
+            onRetrySync()
+        }
+    }
+
     val activeConv = conversations.firstOrNull {
         it.id == activeConversationId || (activeConversationId != null && activeConversationId in it.allKnownConvIds())
     }
@@ -742,7 +752,7 @@ private fun ChatThreadView(
                             conversation.isBlocked -> "🚫 المحادثة محظورة"
                             listingCode.isNotBlank() -> "الطلب #$listingCode"
                             isOtherMatchmaker -> "خطابة معتمدة"
-                            else -> "عضو مسجل"
+                            else -> "دردشة خاصة"
                         },
                         fontFamily = TajawalFontFamily,
                         color = if (conversation.isBlocked) Color(0xFFEF4444) else textSecondary,
