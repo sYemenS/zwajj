@@ -7,6 +7,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,9 +16,11 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -291,35 +294,47 @@ fun StoryViewerDialog(
         return
     }
 
-    var currentIndex by remember(initialIndex, stories.size) {
+    var currentIndex by remember(initialIndex) {
         mutableIntStateOf(initialIndex.coerceIn(0, (stories.size - 1).coerceAtLeast(0)))
     }
-    val currentStory = stories.getOrNull(currentIndex) ?: run {
+    val safeIndex = currentIndex.coerceIn(0, (stories.size - 1).coerceAtLeast(0))
+    if (safeIndex != currentIndex) {
+        currentIndex = safeIndex
+    }
+    val currentStory = stories.getOrNull(safeIndex) ?: run {
         onDismiss()
         return
     }
 
     var isPaused by remember(currentStory.id) { mutableStateOf(false) }
 
+    val advanceToNextStoryOrDismiss: () -> Unit = {
+        if (safeIndex < stories.size - 1) {
+            currentIndex = safeIndex + 1
+        } else {
+            onDismiss()
+        }
+    }
+
     LaunchedEffect(currentStory.id) {
         onViewStory(currentStory)
     }
 
-    LaunchedEffect(currentStory.id, isPaused) {
+    LaunchedEffect(currentStory.id, isPaused, stories.size) {
         if (!isPaused) {
             delay(7000)
-            if (currentIndex < stories.size - 1) {
-                currentIndex++
-            } else {
-                onDismiss()
-            }
+            advanceToNextStoryOrDismiss()
         }
     }
 
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
     ) {
+        val storyTapInteractionSource = remember { MutableInteractionSource() }
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -328,6 +343,14 @@ fun StoryViewerDialog(
                         listOf(Color(0xFF0E051C), Color(0xFF1E0B38), Color(0xFF0B0414))
                     )
                 )
+                .clickable(
+                    interactionSource = storyTapInteractionSource,
+                    indication = null,
+                    onClick = advanceToNextStoryOrDismiss
+                )
+                .testTag("story_viewer_tap_area")
+                .statusBarsPadding()
+                .navigationBarsPadding()
                 .padding(16.dp)
         ) {
             Column(
@@ -459,19 +482,20 @@ fun StoryViewerDialog(
 
                             Box(
                                 modifier = Modifier
-                                    .size(36.dp)
+                                    .size(40.dp)
                                     .clip(CircleShape)
-                                    .background(Color.White.copy(alpha = 0.12f))
-                                    .clickable { onDismiss() },
+                                    .background(Color.White.copy(alpha = 0.14f))
+                                    .clickable { onDismiss() }
+                                    .testTag("story_viewer_close_button"),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Text("✕", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                                Text("✕", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold)
                             }
                         }
                     }
                 }
 
-                // وسط القصة: الصورة أو النص بتصميم هادئ وأنيق
+                // وسط القصة: الصورة أو النص بتصميم هادئ وأنيق (النقر في أي مكان ينقل فوراً للقصة التالية)
                 Box(
                     modifier = Modifier
                         .weight(1f)
@@ -479,8 +503,7 @@ fun StoryViewerDialog(
                         .padding(vertical = 16.dp)
                         .clip(RoundedCornerShape(24.dp))
                         .background(Color(0xFF1A0D30))
-                        .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(24.dp))
-                        .clickable { isPaused = !isPaused },
+                        .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(24.dp)),
                     contentAlignment = Alignment.Center
                 ) {
                     val storyPhoto = currentStory.resolvedPhotoUrl()

@@ -8,6 +8,7 @@ import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import coil.request.CachePolicy
 import com.example.data.KhatabaRepository
+import com.example.notifications.KhatabaNotificationManager
 import okhttp3.OkHttpClient
 import java.io.File
 import java.util.concurrent.TimeUnit
@@ -17,6 +18,7 @@ class KhatabaApplication : Application(), ImageLoaderFactory {
     override fun onCreate() {
         super.onCreate()
         KhatabaRepository.ensureDefaultFirebaseApp(this)
+        KhatabaNotificationManager.createNotificationChannels(this)
         Coil.setImageLoader(this)
     }
 

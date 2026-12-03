@@ -11,6 +11,7 @@ import com.example.model.AdminPlatformSettings
 import com.example.model.AdminReportItem
 import com.example.model.AppNotificationItem
 import com.example.model.ChatConversation
+import com.example.model.ChatMessage
 import com.example.model.LIVE_CHAT_LINK_FORBIDDEN_MESSAGE
 import com.example.model.LiveChatMessage
 import com.example.model.MarriageProfile
@@ -23,7 +24,10 @@ import com.example.model.containsForbiddenLiveChatLink
 import com.example.model.currentIsoTimestamp
 import com.example.model.generateSixDigitProfileId
 import com.example.model.getCountryDialCode
+import com.example.model.parseIsoToMillis
+import com.example.notifications.KhatabaNotificationManager
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -116,9 +120,357 @@ class KhatabaViewModel(application: Application) : AndroidViewModel(application)
         .distinctUntilChanged()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    private val _isAppInForeground = MutableStateFlow(true)
+    private var lastObservedPrivateUserId: String = ""
+    private var privateSessionStartMs: Long = System.currentTimeMillis()
+    private var hasPrivateMessagesBaseline: Boolean = false
+    private val seenPrivateMessageKeys = mutableSetOf<String>()
+    private val publicSessionStartMs: Long = System.currentTimeMillis()
+    private var hasPublicChatBaseline: Boolean = false
+    private val seenPublicMessageKeys = mutableSetOf<String>()
+    private var pendingNotificationConversationId: String? = null
+
     init {
+        KhatabaNotificationManager.createNotificationChannels(application.applicationContext)
         liveChatRepository.reloadQuickGuestSession()
         repository.ensureInitialSupabaseSyncStarted()
+        startSystemNotificationWatchers()
+    }
+
+    private fun startSystemNotificationWatchers() {
+        // 1. مراقبة الرسائل الخاصة لإرسال إشعارات نظام حقيقية على قناة الرسائل الخاصة (IMPORTANCE_HIGH)
+        viewModelScope.launch {
+            conversations.collect { convList ->
+                processPrivateMessageNotifications(convList)
+                val pendingConvId = pendingNotificationConversationId
+                if (!pendingConvId.isNullOrBlank() && repository.hasChatIdentity()) {
+                    val matched = convList.firstOrNull {
+                        it.id == pendingConvId || pendingConvId in it.allKnownConvIds()
+                    }
+                    if (matched != null) {
+                        pendingNotificationConversationId = null
+                        _selectedProfileForSpotlight.value = null
+                        _activeBottomTab.value = BottomNavTab.MESSAGES
+                        _activeConversationId.value = matched.id
+                        KhatabaNotificationManager.cancelPrivateConversationNotification(
+                            getApplication(),
+                            matched.id
+                        )
+                        viewModelScope.launch {
+                            repository.markConversationRead(matched.id)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. مراقبة رسائل الدردشة العامة لإرسال إشعارات نظام مستقلة على قناة الدردشة العامة (IMPORTANCE_DEFAULT)
+        viewModelScope.launch {
+            combine(
+                liveChatRepository.messages,
+                liveChatRepository.blockedUserIds
+            ) { allMessages, blockedIds ->
+                if (blockedIds.isEmpty()) allMessages
+                else allMessages.filterNot { it.senderId.isNotBlank() && it.senderId in blockedIds }
+            }.collect { publicMsgs ->
+                processPublicChatNotifications(publicMsgs)
+            }
+        }
+
+        // 3. دورة مزامنة خفيفة للرسائل الخاصة والدردشة العامة حتى تصدر إشعارات النظام الفورية عند وصول رسائل جديدة
+        viewModelScope.launch {
+            liveChatRepository.fetchPublicChatMessages(limit = 30, silent = true)
+            while (true) {
+                val intervalMs = if (_isAppInForeground.value) 8_000L else 20_000L
+                delay(intervalMs)
+                if (repository.hasChatIdentity()) {
+                    repository.fetchChatStateFromServer()
+                }
+                liveChatRepository.fetchPublicChatMessages(limit = 30, silent = true)
+            }
+        }
+    }
+
+    private fun processPrivateMessageNotifications(convList: List<ChatConversation>) {
+        val ctx = getApplication<Application>().applicationContext
+        val currentUid = repository.currentChatUserIdOrNull().orEmpty()
+        if (currentUid != lastObservedPrivateUserId) {
+            lastObservedPrivateUserId = currentUid
+            privateSessionStartMs = System.currentTimeMillis()
+            hasPrivateMessagesBaseline = false
+            seenPrivateMessageKeys.clear()
+        }
+        if (currentUid.isBlank()) return
+
+        if (!hasPrivateMessagesBaseline) {
+            if (convList.isEmpty()) return
+            hasPrivateMessagesBaseline = true
+            val baselineKeys = mutableListOf<String>()
+            val activeConvId = _activeConversationId.value
+            val isForegroundOnMessages = _isAppInForeground.value && _activeBottomTab.value == BottomNavTab.MESSAGES
+
+            for (conv in convList) {
+                val isViewingThisConversation = isForegroundOnMessages &&
+                    !activeConvId.isNullOrBlank() &&
+                    (activeConvId == conv.id || activeConvId in conv.allKnownConvIds())
+
+                if (conv.messages.isNotEmpty()) {
+                    var freshIncomingToNotify: ChatMessage? = null
+                    for (msg in conv.messages) {
+                        val key = buildPrivateMessageKey(conv.id, msg)
+                        seenPrivateMessageKeys.add(key)
+                        baselineKeys.add(key)
+                        val msgTimeMs = parseIsoToMillis(msg.createdAt)
+                        if (!conv.isBlocked &&
+                            msgTimeMs > privateSessionStartMs &&
+                            !isMessageFromCurrentUser(msg) &&
+                            !isViewingThisConversation &&
+                            !KhatabaNotificationManager.isPrivateMessageNotified(ctx, key)
+                        ) {
+                            freshIncomingToNotify = msg
+                        }
+                    }
+                    if (freshIncomingToNotify != null) {
+                        val senderName = resolvePrivateSenderName(conv, freshIncomingToNotify)
+                        val msgTimeMs = parseIsoToMillis(freshIncomingToNotify.createdAt)
+                            .takeIf { it > 0L } ?: System.currentTimeMillis()
+                        KhatabaNotificationManager.showPrivateMessageNotification(
+                            context = ctx,
+                            conversationId = conv.id,
+                            senderName = senderName,
+                            rawMessageText = freshIncomingToNotify.text,
+                            timestampMs = msgTimeMs
+                        )
+                    }
+                } else if (conv.lastMessage.isNotBlank()) {
+                    val fallbackKey = buildConversationFallbackKey(conv)
+                    seenPrivateMessageKeys.add(fallbackKey)
+                    baselineKeys.add(fallbackKey)
+                }
+            }
+            KhatabaNotificationManager.markPrivateMessagesNotified(ctx, baselineKeys)
+            return
+        }
+
+        val activeConvId = _activeConversationId.value
+        val isForegroundOnMessages = _isAppInForeground.value && _activeBottomTab.value == BottomNavTab.MESSAGES
+        val newlyHandledKeys = mutableListOf<String>()
+
+        for (conv in convList) {
+            if (conv.isBlocked) continue
+            val isViewingThisConversation = isForegroundOnMessages &&
+                !activeConvId.isNullOrBlank() &&
+                (activeConvId == conv.id || activeConvId in conv.allKnownConvIds())
+
+            if (conv.messages.isNotEmpty()) {
+                val unseenIncoming = mutableListOf<ChatMessage>()
+                for (msg in conv.messages) {
+                    val key = buildPrivateMessageKey(conv.id, msg)
+                    if (key in seenPrivateMessageKeys) continue
+                    seenPrivateMessageKeys.add(key)
+                    newlyHandledKeys.add(key)
+
+                    if (isMessageFromCurrentUser(msg)) continue
+                    if (KhatabaNotificationManager.isPrivateMessageNotified(ctx, key)) continue
+                    if (isViewingThisConversation) continue
+
+                    unseenIncoming.add(msg)
+                }
+
+                val latestIncoming = unseenIncoming.lastOrNull()
+                if (latestIncoming != null) {
+                    val senderName = resolvePrivateSenderName(conv, latestIncoming)
+                    val msgTimeMs = parseIsoToMillis(latestIncoming.createdAt)
+                        .takeIf { it > 0L } ?: System.currentTimeMillis()
+                    KhatabaNotificationManager.showPrivateMessageNotification(
+                        context = ctx,
+                        conversationId = conv.id,
+                        senderName = senderName,
+                        rawMessageText = latestIncoming.text,
+                        timestampMs = msgTimeMs
+                    )
+                }
+            } else if (conv.lastMessage.isNotBlank() && conv.unreadCount > 0) {
+                val fallbackKey = buildConversationFallbackKey(conv)
+                if (fallbackKey !in seenPrivateMessageKeys) {
+                    seenPrivateMessageKeys.add(fallbackKey)
+                    newlyHandledKeys.add(fallbackKey)
+                    val isSelfLast = repository.isCurrentUserIdentifier(conv.lastSenderId)
+                    if (!isSelfLast &&
+                        !isViewingThisConversation &&
+                        !KhatabaNotificationManager.isPrivateMessageNotified(ctx, fallbackKey)
+                    ) {
+                        val senderName = resolveOtherParticipantName(conv)
+                        val msgTimeMs = parseIsoToMillis(conv.lastTimestamp)
+                            .takeIf { it > 0L } ?: System.currentTimeMillis()
+                        KhatabaNotificationManager.showPrivateMessageNotification(
+                            context = ctx,
+                            conversationId = conv.id,
+                            senderName = senderName,
+                            rawMessageText = conv.lastMessage,
+                            timestampMs = msgTimeMs
+                        )
+                    }
+                }
+            }
+        }
+
+        if (newlyHandledKeys.isNotEmpty()) {
+            KhatabaNotificationManager.markPrivateMessagesNotified(ctx, newlyHandledKeys)
+        }
+    }
+
+    private fun processPublicChatNotifications(messages: List<LiveChatMessage>) {
+        if (messages.isEmpty()) return
+        val ctx = getApplication<Application>().applicationContext
+
+        if (!hasPublicChatBaseline) {
+            hasPublicChatBaseline = true
+            val (myLiveSenderId, _, _) = resolveLiveChatSenderIdentity()
+            val isViewingPublicChat = _isAppInForeground.value && _activeBottomTab.value == BottomNavTab.LIVE_CHAT
+            val baselineKeys = mutableListOf<String>()
+            var freshNotifiable: LiveChatMessage? = null
+            for (msg in messages) {
+                if (msg.isPending || msg.id.isBlank()) continue
+                seenPublicMessageKeys.add(msg.id)
+                baselineKeys.add(msg.id)
+                val msgTimeMs = parseIsoToMillis(msg.createdAt)
+                val isSelf = (myLiveSenderId.isNotBlank() && msg.senderId.equals(myLiveSenderId, ignoreCase = true)) ||
+                    repository.isCurrentUserIdentifier(msg.senderId)
+                if (msgTimeMs > publicSessionStartMs &&
+                    !isSelf &&
+                    !isViewingPublicChat &&
+                    !KhatabaNotificationManager.isPublicMessageNotified(ctx, msg.id)
+                ) {
+                    freshNotifiable = msg
+                }
+            }
+            if (freshNotifiable != null) {
+                val msgTimeMs = parseIsoToMillis(freshNotifiable.createdAt)
+                    .takeIf { it > 0L } ?: System.currentTimeMillis()
+                KhatabaNotificationManager.showPublicChatNotification(
+                    context = ctx,
+                    senderName = freshNotifiable.senderName,
+                    rawMessageText = freshNotifiable.content,
+                    hasImage = freshNotifiable.hasImage,
+                    timestampMs = msgTimeMs
+                )
+            }
+            KhatabaNotificationManager.markPublicMessagesNotified(ctx, baselineKeys)
+            return
+        }
+
+        val (myLiveSenderId, _, _) = resolveLiveChatSenderIdentity()
+        val isViewingPublicChat = _isAppInForeground.value && _activeBottomTab.value == BottomNavTab.LIVE_CHAT
+        val newlyHandledKeys = mutableListOf<String>()
+        var latestNotifiable: LiveChatMessage? = null
+
+        for (msg in messages) {
+            if (msg.isPending || msg.id.isBlank()) continue
+            if (msg.id in seenPublicMessageKeys) continue
+            seenPublicMessageKeys.add(msg.id)
+            newlyHandledKeys.add(msg.id)
+
+            val isSelf = (myLiveSenderId.isNotBlank() && msg.senderId.equals(myLiveSenderId, ignoreCase = true)) ||
+                repository.isCurrentUserIdentifier(msg.senderId)
+            if (isSelf) continue
+            if (KhatabaNotificationManager.isPublicMessageNotified(ctx, msg.id)) continue
+            if (isViewingPublicChat) continue
+
+            latestNotifiable = msg
+        }
+
+        if (latestNotifiable != null) {
+            val msgTimeMs = parseIsoToMillis(latestNotifiable.createdAt)
+                .takeIf { it > 0L } ?: System.currentTimeMillis()
+            KhatabaNotificationManager.showPublicChatNotification(
+                context = ctx,
+                senderName = latestNotifiable.senderName,
+                rawMessageText = latestNotifiable.content,
+                hasImage = latestNotifiable.hasImage,
+                timestampMs = msgTimeMs
+            )
+        }
+
+        if (newlyHandledKeys.isNotEmpty()) {
+            KhatabaNotificationManager.markPublicMessagesNotified(ctx, newlyHandledKeys)
+        }
+    }
+
+    private fun isMessageFromCurrentUser(msg: ChatMessage): Boolean {
+        return repository.isCurrentUserIdentifier(msg.senderId) ||
+            repository.isCurrentUserIdentifier(msg.senderEmail) ||
+            repository.isCurrentUserIdentifier(msg.senderName)
+    }
+
+    private fun resolvePrivateSenderName(conv: ChatConversation, msg: ChatMessage): String {
+        val direct = msg.senderName.trim()
+        if (direct.isNotBlank() && !repository.isCurrentUserIdentifier(direct)) {
+            return direct
+        }
+        val mapped = conv.resolvedParticipantNamesMap()[msg.senderId]?.trim().orEmpty()
+        if (mapped.isNotBlank() && !repository.isCurrentUserIdentifier(mapped)) {
+            return mapped
+        }
+        return resolveOtherParticipantName(conv)
+    }
+
+    private fun resolveOtherParticipantName(conv: ChatConversation): String {
+        val aIsMine = repository.isCurrentUserIdentifier(conv.participantAId) ||
+            repository.isCurrentUserIdentifier(conv.participantAEmail) ||
+            repository.isCurrentUserIdentifier(conv.participantAName)
+        val candidate = if (aIsMine) conv.participantBName else conv.participantAName
+        return candidate.trim().ifBlank {
+            conv.listingTitle.trim().ifBlank { "عضو" }
+        }
+    }
+
+    private fun buildPrivateMessageKey(conversationId: String, msg: ChatMessage): String {
+        return msg.id.trim().ifBlank {
+            "${conversationId}_${msg.senderId}_${msg.createdAt}_${msg.text.hashCode()}"
+        }
+    }
+
+    private fun buildConversationFallbackKey(conv: ChatConversation): String {
+        return "conv_${conv.id}_${conv.lastTimestamp}_${conv.lastMessage.hashCode()}"
+    }
+
+    /**
+     * توجيه المستخدم مباشرة عند الضغط على إشعار النظام الخارجي:
+     * - إشعار الرسالة الخاصة يفتح المحادثة الخاصة مع المرسل مباشرة.
+     * - إشعار الدردشة العامة يفتح شاشة الدردشة العامة مباشرة.
+     */
+    fun handleNotificationTap(notificationType: String?, conversationId: String?) {
+        val ctx = getApplication<Application>().applicationContext
+        when (notificationType) {
+            KhatabaNotificationManager.TYPE_PUBLIC_CHAT -> {
+                pendingNotificationConversationId = null
+                _selectedProfileForSpotlight.value = null
+                _activeConversationId.value = null
+                _activeBottomTab.value = BottomNavTab.LIVE_CHAT
+                KhatabaNotificationManager.cancelPublicChatNotification(ctx)
+                refreshLiveChatMessages(silent = false)
+            }
+            KhatabaNotificationManager.TYPE_PRIVATE_MESSAGE -> {
+                _selectedProfileForSpotlight.value = null
+                if (repository.hasChatIdentity()) {
+                    _activeBottomTab.value = BottomNavTab.MESSAGES
+                    if (!conversationId.isNullOrBlank()) {
+                        _activeConversationId.value = conversationId
+                        KhatabaNotificationManager.cancelPrivateConversationNotification(ctx, conversationId)
+                        viewModelScope.launch {
+                            repository.markConversationRead(conversationId)
+                            repository.fetchChatStateFromServer()
+                        }
+                    } else {
+                        repository.triggerImmediateChatSync()
+                    }
+                } else {
+                    pendingNotificationConversationId = conversationId
+                    _showAuthGateModal.value = true
+                }
+            }
+        }
     }
 
     fun refreshAllNow() {
@@ -142,10 +494,20 @@ class KhatabaViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun onAppResumed() {
+        _isAppInForeground.value = true
         repository.onAppResumed()
+        if (_activeBottomTab.value == BottomNavTab.LIVE_CHAT) {
+            KhatabaNotificationManager.cancelPublicChatNotification(getApplication())
+        } else if (_activeBottomTab.value == BottomNavTab.MESSAGES && !_activeConversationId.value.isNullOrBlank()) {
+            KhatabaNotificationManager.cancelPrivateConversationNotification(
+                getApplication(),
+                _activeConversationId.value!!
+            )
+        }
     }
 
     fun onAppBackgrounded() {
+        _isAppInForeground.value = false
         repository.flushPendingLocalSavesNow()
     }
 
@@ -497,6 +859,7 @@ class KhatabaViewModel(application: Application) : AndroidViewModel(application)
             _activeConversationId.value = null
             _selectedProfileForSpotlight.value = null
             _activeBottomTab.value = BottomNavTab.LIVE_CHAT
+            KhatabaNotificationManager.cancelPublicChatNotification(getApplication())
             if (!hasLiveChatIdentity()) {
                 _showQuickLoginDialog.value = true
             }
@@ -735,6 +1098,7 @@ class KhatabaViewModel(application: Application) : AndroidViewModel(application)
         }
         requireChatIdentityThen {
             _activeConversationId.value = conversationId
+            KhatabaNotificationManager.cancelPrivateConversationNotification(getApplication(), conversationId)
             viewModelScope.launch {
                 repository.markConversationRead(conversationId)
                 repository.fetchChatStateFromServer()
