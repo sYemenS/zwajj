@@ -37,6 +37,7 @@ import com.google.firebase.firestore.SetOptions
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -63,6 +64,7 @@ import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class EmailNotVerifiedException(val email: String) : Exception(
     "⚠️ لم يتم تفعيل حسابك بعد! لقد أرسلنا رابط التأكيد إلى بريدك الإلكتروني (يرجى فحص صندوق الوارد أو البريد المهمل Spam/Junk والضغط على الرابط لتفعيل الحساب)."
@@ -79,6 +81,18 @@ class KhatabaRepository(private val context: Context) {
         const val PREF_CHAT_CONVS = "khataba_chat_convs_v1"
         const val PREF_CHAT_MSGS = "khataba_chat_msgs_v1"
         const val PREF_MEMBER_SESSION = "khataba_member_session"
+
+        // حجم الدفعة للتحميل التدريجي من Supabase (30 عنصراً في كل دفعة)
+        const val PROFILES_PAGE_SIZE = 30
+        private const val MAX_PAGINATED_PROFILES_CAP = 450
+
+        // أعلام تجميع الحفظ المحلي دفعة واحدة (Batch) لمنع تكرار الكتابة على القرص ومنع ANR
+        private const val DIRTY_CHAT_STATE = 1 shl 0
+        private const val DIRTY_LOCAL_PROFILES = 1 shl 1
+        private const val DIRTY_REMOTE_PROFILES = 1 shl 2
+        private const val DIRTY_LOCAL_STORIES = 1 shl 3
+        private const val DIRTY_REMOTE_STORIES = 1 shl 4
+        private const val DIRTY_MATCHMAKERS = 1 shl 5
 
         const val PRODUCTION_SERVER_URL = "https://khataba-misyar.ai.studio"
 
@@ -213,6 +227,23 @@ class KhatabaRepository(private val context: Context) {
     private val _lastSyncError = MutableStateFlow<String?>(null)
     val lastSyncError: StateFlow<String?> = _lastSyncError.asStateFlow()
 
+    private val _isLoadingMoreProfiles = MutableStateFlow(false)
+    val isLoadingMoreProfiles: StateFlow<Boolean> = _isLoadingMoreProfiles.asStateFlow()
+
+    private val _hasMoreProfiles = MutableStateFlow(true)
+    val hasMoreProfiles: StateFlow<Boolean> = _hasMoreProfiles.asStateFlow()
+
+    @Volatile
+    private var nextProfilesOffset: Int = 0
+
+    @Volatile
+    private var profilesUseIdOrder: Boolean = true
+
+    private val pendingPrefsDirtyFlags = AtomicInteger(0)
+    private val prefsBatchMutex = Mutex()
+    private val prefsBatchScheduleLock = Any()
+    private var prefsBatchJob: Job? = null
+
     @Volatile
     private var lastSuccessfulSyncMillis: Long = 0L
 
@@ -267,21 +298,24 @@ class KhatabaRepository(private val context: Context) {
         // 0. تهيئة FirebaseApp للمصادقة فقط
         ensureDefaultFirebaseApp(context)
 
-        // 1. تحميل الجلسة والذاكرة المؤقتة (Cache) والمحادثات المحفوظة محلياً
-        loadSavedPreferences()
-        rebuildMergedProfiles()
-        rebuildMergedStories()
-        mergeConversationsAndMessages(persistToPrefs = false)
+        // 1. تحميل الإعدادات الخفيفة وجلسة الدخول فوراً دون أي حظر للخيط الرئيسي
+        loadLightweightSessionPreferences()
 
-        if (_profiles.value.isNotEmpty()) {
-            _isInitialLoading.value = false
-        }
-
-        // 2. الجلب الفوري والمباشر لجميع العروض والخطابات والقصص من Supabase دون انتظار Firestore أو أي سيرفر قديم
-        ensureInitialSupabaseSyncStarted()
-
-        // 3. التحقق من جلسة Firebase Auth في مسار خلفي مستقل دون تعطيل تحميل البيانات من Supabase
+        // 2. تحميل البيانات المخزنة محلياً (JSON) في خيط خلفي IO لمنع التهنيق (ANR) عند فتح التطبيق ثم بدء المزامنة الحية
         repoScope.launch {
+            loadHeavyCachedDataOnIo()
+            rebuildMergedProfiles()
+            rebuildMergedStories()
+            mergeConversationsAndMessages(persistToPrefs = false)
+
+            if (_profiles.value.isNotEmpty()) {
+                _isInitialLoading.value = false
+            }
+
+            // 3. الجلب الفوري والمباشر لأول دفعة (30 عنصراً) من العروض والخطابات والقصص من Supabase
+            ensureInitialSupabaseSyncStarted()
+
+            // 4. التحقق من جلسة Firebase Auth في مسار خلفي مستقل دون تعطيل تحميل البيانات من Supabase
             verifyExistingFirebaseSessionOnLaunch()
             if (hasChatIdentity()) {
                 fetchChatStateFromServer()
@@ -2070,8 +2104,8 @@ class KhatabaRepository(private val context: Context) {
     }
 
     /**
-     * جلب العروض من Supabase بنظام الصفحات الخفيفة (Pagination) مع منع تداخل الطلبات (Single-Flight Mutex)
-     * لتفادي خطأ مهلة استعلام PostgreSQL (57014 statement timeout) عند وجود مئات العروض.
+     * جلب أول دفعة من العروض (30 عنصراً) من Supabase بنظام التحميل التدريجي (Pagination)
+     * مع منع تداخل الطلبات (Single-Flight Mutex) لتقليل استهلاك البيانات (Egress) وتسريع فتح الشاشة الرئيسية.
      */
     suspend fun fetchProfilesFromServer(force: Boolean = false): Boolean = withContext(Dispatchers.IO) {
         profilesFetchMutex.withLock {
@@ -2086,15 +2120,105 @@ class KhatabaRepository(private val context: Context) {
                 return@withLock true
             }
 
-            val freshMap = linkedMapOf<String, MarriageProfile>()
-            var pageSize = 40
-            var offset = 0
-            val maxTotalRows = 450
+            val pageSize = PROFILES_PAGE_SIZE
             var useIdOrder = true
-            var pagesLoaded = 0
-            var firstPageError: String? = null
+            val query = "select=*&order=id.desc&limit=$pageSize&offset=0"
 
-            while (offset < maxTotalRows) {
+            var result = SupabaseClient.executeRest(
+                method = "GET",
+                table = "profiles",
+                query = query
+            )
+
+            // إذا تسبب الفرز ببطء أو مهلة 57014 ننتقل فوراً لاستعلام أخف بدون ORDER BY
+            if (result.isFailure) {
+                val errText = result.exceptionOrNull()?.message.orEmpty()
+                val isTimeoutOrOrderErr = errText.contains("57014") ||
+                    errText.contains("statement timeout", ignoreCase = true) ||
+                    errText.contains("42703")
+
+                if (isTimeoutOrOrderErr) {
+                    useIdOrder = false
+                    result = SupabaseClient.executeRest(
+                        method = "GET",
+                        table = "profiles",
+                        query = "select=*&limit=$pageSize&offset=0"
+                    )
+                }
+            }
+
+            if (result.isFailure) {
+                val errMsg = result.exceptionOrNull()?.let { it.message ?: it.javaClass.simpleName }
+                    ?: "تعذر جلب العروض من Supabase"
+                Log.e(TAG, "Failed fetching first profiles page from Supabase: $errMsg")
+                lastProfilesFetchError = errMsg
+                _lastSyncError.value = buildCombinedSyncError()
+                _isInitialLoading.value = false
+                return@withLock false
+            }
+
+            val freshMap = linkedMapOf<String, MarriageProfile>()
+            val responseStr = result.getOrNull().orEmpty().trim()
+            val pageCount = try {
+                if (responseStr.isEmpty()) {
+                    0
+                } else {
+                    val array = JSONArray(responseStr)
+                    for (i in 0 until array.length()) {
+                        val item = array.optJSONObject(i) ?: continue
+                        parseProfileFromJsonObject(item)?.let { p ->
+                            if (p.id !in deletedProfileIds && p.status !in listOf("rejected", "archived", "deleted")) {
+                                freshMap[p.id] = p
+                            }
+                        }
+                    }
+                    array.length()
+                }
+            } catch (e: Exception) {
+                val errMsg = "خطأ في قراءة بيانات العروض: ${e.message ?: e.javaClass.simpleName}"
+                Log.e(TAG, errMsg, e)
+                lastProfilesFetchError = errMsg
+                _lastSyncError.value = buildCombinedSyncError()
+                _isInitialLoading.value = false
+                return@withLock false
+            }
+
+            profilesUseIdOrder = useIdOrder
+            nextProfilesOffset = pageCount
+            _hasMoreProfiles.value = pageCount >= pageSize && nextProfilesOffset < MAX_PAGINATED_PROFILES_CAP
+
+            synchronized(apiProfilesMap) {
+                apiProfilesMap.clear()
+                apiProfilesMap.putAll(freshMap)
+            }
+            rebuildMergedProfiles()
+            saveCachedRemoteProfilesToPrefs()
+            val doneMs = System.currentTimeMillis()
+            lastSuccessfulSyncMillis = doneMs
+            lastProfilesFetchSuccessMillis = doneMs
+            lastProfilesFetchError = null
+            _lastSyncError.value = buildCombinedSyncError()
+            _isInitialLoading.value = false
+            true
+        }
+    }
+
+    /**
+     * تحميل الدفعة التالية (30 عنصراً) من العروض تدريجياً عند التمرير في الشاشة الرئيسية.
+     */
+    suspend fun loadNextProfilesPage(): Boolean = withContext(Dispatchers.IO) {
+        if (!_hasMoreProfiles.value || nextProfilesOffset >= MAX_PAGINATED_PROFILES_CAP) {
+            return@withContext false
+        }
+        profilesFetchMutex.withLock {
+            if (!_hasMoreProfiles.value || nextProfilesOffset >= MAX_PAGINATED_PROFILES_CAP) {
+                return@withLock false
+            }
+            _isLoadingMoreProfiles.value = true
+            try {
+                val pageSize = PROFILES_PAGE_SIZE
+                val offset = nextProfilesOffset
+                var useIdOrder = profilesUseIdOrder
                 val query = if (useIdOrder) {
                     "select=*&order=id.desc&limit=$pageSize&offset=$offset"
                 } else {
@@ -2107,16 +2231,14 @@ class KhatabaRepository(private val context: Context) {
                     query = query
                 )
 
-                // إذا تسبب الفرز أو حجم الصفحة ببطء أو مهلة 57014 ننتقل فوراً لاستعلام أخف بدون ORDER BY
-                if (result.isFailure) {
+                if (result.isFailure && useIdOrder) {
                     val errText = result.exceptionOrNull()?.message.orEmpty()
                     val isTimeoutOrOrderErr = errText.contains("57014") ||
                         errText.contains("statement timeout", ignoreCase = true) ||
                         errText.contains("42703")
-
-                    if (isTimeoutOrOrderErr && (useIdOrder || pageSize > 15)) {
+                    if (isTimeoutOrOrderErr) {
                         useIdOrder = false
-                        pageSize = if (pageSize > 20) 20 else 10
+                        profilesUseIdOrder = false
                         result = SupabaseClient.executeRest(
                             method = "GET",
                             table = "profiles",
@@ -2126,18 +2248,13 @@ class KhatabaRepository(private val context: Context) {
                 }
 
                 if (result.isFailure) {
-                    val errMsg = result.exceptionOrNull()?.let { it.message ?: it.javaClass.simpleName }
-                        ?: "خطأ غير معروف في جلب العروض من Supabase"
-                    if (pagesLoaded == 0) {
-                        firstPageError = errMsg
-                        Log.e(TAG, "Failed fetching profiles from Supabase: $errMsg")
-                    } else {
-                        Log.w(TAG, "Stopped paginated profiles fetch at offset=$offset after $pagesLoaded pages: $errMsg")
-                    }
-                    break
+                    val errMsg = result.exceptionOrNull()?.message ?: "خطأ في تحميل الدفعة التالية"
+                    Log.w(TAG, "loadNextProfilesPage failed at offset=$offset: $errMsg")
+                    return@withLock false
                 }
 
                 val responseStr = result.getOrNull().orEmpty().trim()
+                val batchMap = linkedMapOf<String, MarriageProfile>()
                 val pageCount = try {
                     if (responseStr.isEmpty()) {
                         0
@@ -2147,64 +2264,31 @@ class KhatabaRepository(private val context: Context) {
                             val item = array.optJSONObject(i) ?: continue
                             parseProfileFromJsonObject(item)?.let { p ->
                                 if (p.id !in deletedProfileIds && p.status !in listOf("rejected", "archived", "deleted")) {
-                                    freshMap[p.id] = p
+                                    batchMap[p.id] = p
                                 }
                             }
                         }
                         array.length()
                     }
                 } catch (e: Exception) {
-                    val errMsg = "خطأ في قراءة بيانات العروض: ${e.message ?: e.javaClass.simpleName}"
-                    if (pagesLoaded == 0) {
-                        firstPageError = errMsg
-                        Log.e(TAG, errMsg, e)
-                    }
-                    break
+                    Log.w(TAG, "loadNextProfilesPage parse error: ${e.message}")
+                    return@withLock false
                 }
 
-                pagesLoaded++
+                nextProfilesOffset = offset + pageCount
+                _hasMoreProfiles.value = pageCount >= pageSize && nextProfilesOffset < MAX_PAGINATED_PROFILES_CAP
 
-                // عرض أول دفعة فوراً على الشاشة حتى تظهر العروض للمستخدم في أجزاء من الثانية
-                if (pagesLoaded == 1 && freshMap.isNotEmpty()) {
+                if (batchMap.isNotEmpty()) {
                     synchronized(apiProfilesMap) {
-                        apiProfilesMap.putAll(freshMap)
+                        apiProfilesMap.putAll(batchMap)
                     }
                     rebuildMergedProfiles()
-                    lastProfilesFetchError = null
-                    _lastSyncError.value = buildCombinedSyncError()
-                    _isInitialLoading.value = false
+                    saveCachedRemoteProfilesToPrefs()
                 }
-
-                if (pageCount < pageSize) {
-                    break
-                }
-                offset += pageCount
-                delay(40L)
+                pageCount > 0
+            } finally {
+                _isLoadingMoreProfiles.value = false
             }
-
-            if (pagesLoaded == 0) {
-                val errMsg = firstPageError ?: "تعذر جلب العروض من Supabase"
-                lastProfilesFetchError = errMsg
-                _lastSyncError.value = buildCombinedSyncError()
-                _isInitialLoading.value = false
-                return@withLock false
-            }
-
-            synchronized(apiProfilesMap) {
-                if (freshMap.isNotEmpty() || offset == 0) {
-                    apiProfilesMap.clear()
-                    apiProfilesMap.putAll(freshMap)
-                }
-            }
-            rebuildMergedProfiles()
-            saveCachedRemoteProfilesToPrefs()
-            val doneMs = System.currentTimeMillis()
-            lastSuccessfulSyncMillis = doneMs
-            lastProfilesFetchSuccessMillis = doneMs
-            lastProfilesFetchError = null
-            _lastSyncError.value = buildCombinedSyncError()
-            _isInitialLoading.value = false
-            true
         }
     }
 
@@ -4629,20 +4713,7 @@ class KhatabaRepository(private val context: Context) {
     }
 
     private fun saveLocalStoriesToPrefs() {
-        try {
-            val arr = JSONArray()
-            synchronized(localStoriesMap) {
-                for (s in localStoriesMap.values) {
-                    if (!s.isExpired()) {
-                        arr.put(s.toJsonObject())
-                    }
-                }
-            }
-            prefs.edit()
-                .putString("local_stories_json", arr.toString())
-                .putStringSet("deleted_story_ids", deletedStoryIds.toSet())
-                .apply()
-        } catch (_: Exception) {}
+        scheduleBatchedPrefsSave(DIRTY_LOCAL_STORIES)
     }
 
     /**
@@ -5322,10 +5393,9 @@ class KhatabaRepository(private val context: Context) {
     }
 
     /**
-     * تحميل الجلسة والمحادثات والرسائل المحفوظة في SharedPreferences فور تشغيل التطبيق:
-     * المفاتيح الدائمة: khataba_member_session و khataba_chat_convs_v1 و khataba_chat_msgs_v1
+     * تحميل سريع للإعدادات الخفيفة وجلسة الدخول فقط عند فتح التطبيق لمنع أي حظر للخيط الرئيسي.
      */
-    private fun loadSavedPreferences() {
+    private fun loadLightweightSessionPreferences() {
         _isDarkMode.value = prefs.getBoolean("is_dark_mode", true)
         _favoriteIds.value = prefs.getStringSet("favorite_profile_ids", emptySet()) ?: emptySet()
         _followedMatchmakers.value = prefs.getStringSet("followed_matchmakers", emptySet()) ?: emptySet()
@@ -5334,34 +5404,6 @@ class KhatabaRepository(private val context: Context) {
         }
         prefs.getStringSet("deleted_story_ids", emptySet())?.let {
             deletedStoryIds.addAll(it)
-        }
-        prefs.getString("local_stories_json", null)?.let { json ->
-            try {
-                val arr = JSONArray(json)
-                synchronized(localStoriesMap) {
-                    for (i in 0 until arr.length()) {
-                        val obj = arr.optJSONObject(i) ?: continue
-                        val s = parseStoryFromJsonObject(obj) ?: continue
-                        if (s.id.isNotBlank() && !s.isExpired() && s.id !in deletedStoryIds) {
-                            localStoriesMap[s.id] = s
-                        }
-                    }
-                }
-            } catch (_: Exception) {}
-        }
-        prefs.getString("cached_remote_stories_json", null)?.let { json ->
-            try {
-                val arr = JSONArray(json)
-                synchronized(apiStoriesMap) {
-                    for (i in 0 until arr.length()) {
-                        val obj = arr.optJSONObject(i) ?: continue
-                        val s = parseStoryFromJsonObject(obj) ?: continue
-                        if (s.id.isNotBlank() && !s.isExpired() && s.id !in deletedStoryIds) {
-                            apiStoriesMap[s.id] = s
-                        }
-                    }
-                }
-            } catch (_: Exception) {}
         }
         val savedAdminMode = prefs.getBoolean("last_active_mode_is_admin", false)
         val savedAdminEmail = prefs.getString("admin_session_email", "").orEmpty()
@@ -5407,6 +5449,40 @@ class KhatabaRepository(private val context: Context) {
                     phone = m.optString("phone"),
                     displayName = m.optString("displayName")
                 )
+            } catch (_: Exception) {}
+        }
+    }
+
+    /**
+     * تحميل قوائم JSON الكبيرة (العروض، القصص، الخطابات، المحادثات، الرسائل) في خيط IO خلفي لمنع ANR.
+     */
+    private suspend fun loadHeavyCachedDataOnIo() = withContext(Dispatchers.IO) {
+        prefs.getString("local_stories_json", null)?.let { json ->
+            try {
+                val arr = JSONArray(json)
+                synchronized(localStoriesMap) {
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val s = parseStoryFromJsonObject(obj) ?: continue
+                        if (s.id.isNotBlank() && !s.isExpired() && s.id !in deletedStoryIds) {
+                            localStoriesMap[s.id] = s
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+        prefs.getString("cached_remote_stories_json", null)?.let { json ->
+            try {
+                val arr = JSONArray(json)
+                synchronized(apiStoriesMap) {
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val s = parseStoryFromJsonObject(obj) ?: continue
+                        if (s.id.isNotBlank() && !s.isExpired() && s.id !in deletedStoryIds) {
+                            apiStoriesMap[s.id] = s
+                        }
+                    }
+                }
             } catch (_: Exception) {}
         }
 
@@ -5508,38 +5584,137 @@ class KhatabaRepository(private val context: Context) {
     }
 
     /**
-     * حفظ نسخة كاملة من المحادثات والرسائل في ذاكرة الهاتف (SharedPreferences)
-     * تحت المفاتيح khataba_chat_convs_v1 و khataba_chat_msgs_v1 لمنع اختفائها عند إغلاق التطبيق.
+     * جدولة عملية حفظ محلية مجمّعة (Batch) بحيث تُدمج عدة عمليات حفظ متقاربة في معاملة
+     * SharedPreferences.Editor.apply() واحدة على خيط Dispatchers.IO لتفادي التهنيق (ANR).
+     */
+    private fun scheduleBatchedPrefsSave(flag: Int) {
+        pendingPrefsDirtyFlags.updateAndGet { it or flag }
+        synchronized(prefsBatchScheduleLock) {
+            prefsBatchJob?.cancel()
+            prefsBatchJob = repoScope.launch {
+                delay(300L)
+                flushBatchedPrefsInternal()
+            }
+        }
+    }
+
+    fun flushPendingLocalSavesNow() {
+        if (pendingPrefsDirtyFlags.get() == 0) return
+        synchronized(prefsBatchScheduleLock) {
+            prefsBatchJob?.cancel()
+            prefsBatchJob = null
+        }
+        repoScope.launch {
+            flushBatchedPrefsInternal()
+        }
+    }
+
+    private suspend fun flushBatchedPrefsInternal() = withContext(Dispatchers.IO) {
+        prefsBatchMutex.withLock {
+            val flags = pendingPrefsDirtyFlags.getAndSet(0)
+            if (flags == 0) return@withLock
+
+            try {
+                val editor = prefs.edit()
+                var hasChanges = false
+
+                if ((flags and DIRTY_CHAT_STATE) != 0) {
+                    val convsArray = JSONArray()
+                    synchronized(localConversationsMap) {
+                        for (conv in localConversationsMap.values) {
+                            val cJson = JSONObject(conv.toJsonMap())
+                            val embeddedArr = JSONArray()
+                            for (m in conv.messages) {
+                                embeddedArr.put(JSONObject(m.toJsonMap()))
+                            }
+                            cJson.put("messages", embeddedArr)
+                            convsArray.put(cJson)
+                        }
+                    }
+                    val msgsArray = JSONArray()
+                    synchronized(localMessagesMap) {
+                        for (msg in localMessagesMap.values) {
+                            msgsArray.put(JSONObject(msg.toJsonMap()))
+                        }
+                    }
+                    editor.putString(PREF_CHAT_CONVS, convsArray.toString())
+                    editor.putString(PREF_CHAT_MSGS, msgsArray.toString())
+                    hasChanges = true
+                }
+
+                if ((flags and DIRTY_LOCAL_PROFILES) != 0) {
+                    val arr = JSONArray()
+                    synchronized(localProfilesMap) {
+                        for (p in localProfilesMap.values) {
+                            arr.put(JSONObject(p.toFirestoreMap()))
+                        }
+                    }
+                    editor.putString("local_profiles_json", arr.toString())
+                    editor.putStringSet("deleted_profile_ids", deletedProfileIds.toSet())
+                    hasChanges = true
+                }
+
+                if ((flags and DIRTY_REMOTE_PROFILES) != 0) {
+                    val arr = JSONArray()
+                    for (p in _profiles.value.take(150)) {
+                        if (p.id !in deletedProfileIds) {
+                            arr.put(JSONObject(p.toFirestoreMap()))
+                        }
+                    }
+                    editor.putString("cached_remote_profiles_json", arr.toString())
+                    hasChanges = true
+                }
+
+                if ((flags and DIRTY_LOCAL_STORIES) != 0) {
+                    val arr = JSONArray()
+                    synchronized(localStoriesMap) {
+                        for (s in localStoriesMap.values) {
+                            if (!s.isExpired()) {
+                                arr.put(s.toJsonObject())
+                            }
+                        }
+                    }
+                    editor.putString("local_stories_json", arr.toString())
+                    editor.putStringSet("deleted_story_ids", deletedStoryIds.toSet())
+                    hasChanges = true
+                }
+
+                if ((flags and DIRTY_REMOTE_STORIES) != 0) {
+                    val arr = JSONArray()
+                    for (s in _stories.value) {
+                        if (!s.isExpired() && s.id !in deletedStoryIds) {
+                            arr.put(s.toJsonObject())
+                        }
+                    }
+                    editor.putString("cached_remote_stories_json", arr.toString())
+                    hasChanges = true
+                }
+
+                if ((flags and DIRTY_MATCHMAKERS) != 0) {
+                    val arr = JSONArray()
+                    for (m in _matchmakers.value) {
+                        if (!m.isArchived) {
+                            arr.put(JSONObject(m.toFirestoreMap()))
+                        }
+                    }
+                    editor.putString("cached_matchmakers_json", arr.toString())
+                    hasChanges = true
+                }
+
+                if (hasChanges) {
+                    editor.apply()
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed flushing batched prefs: ${e.message}")
+            }
+        }
+    }
+
+    /**
+     * حفظ نسخة كاملة من المحادثات والرسائل في ذاكرة الهاتف (SharedPreferences) ضمن دفعة الحفظ المجمّعة (Batch).
      */
     private fun saveChatStateToPrefs() {
-        try {
-            val convsArray = JSONArray()
-            synchronized(localConversationsMap) {
-                for (conv in localConversationsMap.values) {
-                    val cJson = JSONObject(conv.toJsonMap())
-                    val embeddedArr = JSONArray()
-                    for (m in conv.messages) {
-                        embeddedArr.put(JSONObject(m.toJsonMap()))
-                    }
-                    cJson.put("messages", embeddedArr)
-                    convsArray.put(cJson)
-                }
-            }
-
-            val msgsArray = JSONArray()
-            synchronized(localMessagesMap) {
-                for (msg in localMessagesMap.values) {
-                    msgsArray.put(JSONObject(msg.toJsonMap()))
-                }
-            }
-
-            prefs.edit()
-                .putString(PREF_CHAT_CONVS, convsArray.toString())
-                .putString(PREF_CHAT_MSGS, msgsArray.toString())
-                .apply()
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed saving chat state to prefs: ${e.message}")
-        }
+        scheduleBatchedPrefsSave(DIRTY_CHAT_STATE)
     }
 
     private fun saveAuthSessionsToPrefs() {
@@ -5577,67 +5752,25 @@ class KhatabaRepository(private val context: Context) {
         } else {
             editor.remove("current_matchmaker_json")
         }
-        editor.commit()
+        editor.apply()
     }
 
     private fun saveLocalProfilesToPrefs() {
-        try {
-            val arr = JSONArray()
-            synchronized(localProfilesMap) {
-                for (p in localProfilesMap.values) {
-                    arr.put(JSONObject(p.toFirestoreMap()))
-                }
-            }
-            prefs.edit()
-                .putString("local_profiles_json", arr.toString())
-                .putStringSet("deleted_profile_ids", deletedProfileIds.toSet())
-                .apply()
-        } catch (_: Exception) {}
+        scheduleBatchedPrefsSave(DIRTY_LOCAL_PROFILES)
     }
 
     /**
-     * حفظ نسخة مؤقتة (Cache) من آخر عروض حية تم جلبها من Firestore/السيرفر لعرضها فوراً في أول ثانية عند فتح التطبيق
-     * قبل أن تستبدلها التحديثات اللحظية.
+     * حفظ نسخة مؤقتة (Cache) من آخر عروض حية ضمن دفعة الحفظ المجمّعة (Batch).
      */
     private fun saveCachedRemoteProfilesToPrefs() {
-        try {
-            val arr = JSONArray()
-            for (p in _profiles.value.take(150)) {
-                if (p.id !in deletedProfileIds) {
-                    arr.put(JSONObject(p.toFirestoreMap()))
-                }
-            }
-            prefs.edit()
-                .putString("cached_remote_profiles_json", arr.toString())
-                .apply()
-        } catch (_: Exception) {}
+        scheduleBatchedPrefsSave(DIRTY_REMOTE_PROFILES)
     }
 
     private fun saveCachedRemoteStoriesToPrefs() {
-        try {
-            val arr = JSONArray()
-            for (s in _stories.value) {
-                if (!s.isExpired() && s.id !in deletedStoryIds) {
-                    arr.put(s.toJsonObject())
-                }
-            }
-            prefs.edit()
-                .putString("cached_remote_stories_json", arr.toString())
-                .apply()
-        } catch (_: Exception) {}
+        scheduleBatchedPrefsSave(DIRTY_REMOTE_STORIES)
     }
 
     private fun saveCachedMatchmakersToPrefs() {
-        try {
-            val arr = JSONArray()
-            for (m in _matchmakers.value) {
-                if (!m.isArchived) {
-                    arr.put(JSONObject(m.toFirestoreMap()))
-                }
-            }
-            prefs.edit()
-                .putString("cached_matchmakers_json", arr.toString())
-                .apply()
-        } catch (_: Exception) {}
+        scheduleBatchedPrefsSave(DIRTY_MATCHMAKERS)
     }
 }

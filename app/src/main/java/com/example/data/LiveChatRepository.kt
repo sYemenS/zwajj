@@ -99,7 +99,7 @@ class LiveChatRepository(private val appContext: Context) {
             .putString(KEY_QUICK_USER_NAME, session.displayName)
             .putString(KEY_LEGACY_QUICK_DISPLAY_NAME, session.displayName)
             .putString(KEY_QUICK_CREATED_AT, session.createdAt)
-            .commit()
+            .apply()
         _quickGuestSession.value = session
     }
 

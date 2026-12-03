@@ -17,16 +17,19 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
@@ -39,12 +42,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -60,6 +63,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.ui.components.AddStoryDialog
@@ -82,6 +86,7 @@ import com.example.ui.theme.CairoFontFamily
 import com.example.ui.theme.KhatabaColors
 import com.example.ui.theme.TajawalFontFamily
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -91,60 +96,63 @@ fun KhatabaNativeApp(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    val allProfiles by viewModel.profiles.collectAsState()
-    val filteredProfiles by viewModel.filteredProfiles.collectAsState()
-    val matchmakers by viewModel.matchmakers.collectAsState()
-    val conversations by viewModel.conversations.collectAsState()
-    val stories by viewModel.stories.collectAsState()
-    val favoriteIds by viewModel.favoriteIds.collectAsState()
-    val followedMatchmakers by viewModel.followedMatchmakers.collectAsState()
-    val notifications by viewModel.notifications.collectAsState()
-    val isDarkMode by viewModel.isDarkMode.collectAsState()
-    val isInitialLoading by viewModel.isInitialLoading.collectAsState()
-    val isRefreshing by viewModel.isRefreshing.collectAsState()
-    val lastSyncError by viewModel.lastSyncError.collectAsState()
+    val allProfiles by viewModel.profiles.collectAsStateWithLifecycle()
+    val filteredProfiles by viewModel.filteredProfiles.collectAsStateWithLifecycle()
+    val paginatedProfiles by viewModel.paginatedProfiles.collectAsStateWithLifecycle()
+    val isLoadingMoreProfiles by viewModel.isLoadingMoreProfiles.collectAsStateWithLifecycle()
+    val hasMoreProfilesToShow by viewModel.hasMoreProfilesToShow.collectAsStateWithLifecycle()
+    val matchmakers by viewModel.matchmakers.collectAsStateWithLifecycle()
+    val conversations by viewModel.conversations.collectAsStateWithLifecycle()
+    val stories by viewModel.stories.collectAsStateWithLifecycle()
+    val favoriteIds by viewModel.favoriteIds.collectAsStateWithLifecycle()
+    val followedMatchmakers by viewModel.followedMatchmakers.collectAsStateWithLifecycle()
+    val notifications by viewModel.notifications.collectAsStateWithLifecycle()
+    val isDarkMode by viewModel.isDarkMode.collectAsStateWithLifecycle()
+    val isInitialLoading by viewModel.isInitialLoading.collectAsStateWithLifecycle()
+    val isRefreshing by viewModel.isRefreshing.collectAsStateWithLifecycle()
+    val lastSyncError by viewModel.lastSyncError.collectAsStateWithLifecycle()
 
-    val activeBottomTab by viewModel.activeBottomTab.collectAsState()
-    val selectedQuickTab by viewModel.selectedQuickTab.collectAsState()
-    val searchQuery by viewModel.searchQuery.collectAsState()
-    val genderFilter by viewModel.genderFilter.collectAsState()
-    val selectedCountry by viewModel.selectedCountry.collectAsState()
-    val selectedCity by viewModel.selectedCity.collectAsState()
-    val selectedMatchmakerFilter by viewModel.selectedMatchmakerFilter.collectAsState()
-    val maritalStatusFilter by viewModel.maritalStatusFilter.collectAsState()
-    val marriageTypeFilter by viewModel.marriageTypeFilter.collectAsState()
-    val ageRangeFilter by viewModel.ageRangeFilter.collectAsState()
+    val activeBottomTab by viewModel.activeBottomTab.collectAsStateWithLifecycle()
+    val selectedQuickTab by viewModel.selectedQuickTab.collectAsStateWithLifecycle()
+    val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
+    val genderFilter by viewModel.genderFilter.collectAsStateWithLifecycle()
+    val selectedCountry by viewModel.selectedCountry.collectAsStateWithLifecycle()
+    val selectedCity by viewModel.selectedCity.collectAsStateWithLifecycle()
+    val selectedMatchmakerFilter by viewModel.selectedMatchmakerFilter.collectAsStateWithLifecycle()
+    val maritalStatusFilter by viewModel.maritalStatusFilter.collectAsStateWithLifecycle()
+    val marriageTypeFilter by viewModel.marriageTypeFilter.collectAsStateWithLifecycle()
+    val ageRangeFilter by viewModel.ageRangeFilter.collectAsStateWithLifecycle()
 
     var showNotificationsModal by remember { mutableStateOf(false) }
     var showAddStoryModal by remember { mutableStateOf(false) }
     var activeStoryViewerIndex by remember { mutableStateOf<Int?>(null) }
 
-    val selectedSpotlightProfile by viewModel.selectedProfileForSpotlight.collectAsState()
-    val showAddModal by viewModel.showAddRequestModal.collectAsState()
-    val editingProfile by viewModel.editingProfile.collectAsState()
-    val showAuthGateModal by viewModel.showAuthGateModal.collectAsState()
+    val selectedSpotlightProfile by viewModel.selectedProfileForSpotlight.collectAsStateWithLifecycle()
+    val showAddModal by viewModel.showAddRequestModal.collectAsStateWithLifecycle()
+    val editingProfile by viewModel.editingProfile.collectAsStateWithLifecycle()
+    val showAuthGateModal by viewModel.showAuthGateModal.collectAsStateWithLifecycle()
 
-    val activeConversationId by viewModel.activeConversationId.collectAsState()
-    val chatFilterTab by viewModel.chatFilterTab.collectAsState()
-    val unreadMessagesCount by viewModel.totalUnreadMessagesCount.collectAsState()
+    val activeConversationId by viewModel.activeConversationId.collectAsStateWithLifecycle()
+    val chatFilterTab by viewModel.chatFilterTab.collectAsStateWithLifecycle()
+    val unreadMessagesCount by viewModel.totalUnreadMessagesCount.collectAsStateWithLifecycle()
 
-    val currentMember by viewModel.currentMember.collectAsState()
-    val currentMatchmaker by viewModel.currentMatchmaker.collectAsState()
-    val isAdmin by viewModel.isAdminLoggedIn.collectAsState()
-    val updatingPhotoProfileId by viewModel.updatingPhotoProfileId.collectAsState()
-    val platformSettings by viewModel.platformSettings.collectAsState()
-    val toastMessage by viewModel.toastMessage.collectAsState()
-    val shouldShowStoreReviewPrompt by viewModel.shouldShowStoreReviewPrompt.collectAsState()
+    val currentMember by viewModel.currentMember.collectAsStateWithLifecycle()
+    val currentMatchmaker by viewModel.currentMatchmaker.collectAsStateWithLifecycle()
+    val isAdmin by viewModel.isAdminLoggedIn.collectAsStateWithLifecycle()
+    val updatingPhotoProfileId by viewModel.updatingPhotoProfileId.collectAsStateWithLifecycle()
+    val platformSettings by viewModel.platformSettings.collectAsStateWithLifecycle()
+    val toastMessage by viewModel.toastMessage.collectAsStateWithLifecycle()
+    val shouldShowStoreReviewPrompt by viewModel.shouldShowStoreReviewPrompt.collectAsStateWithLifecycle()
 
-    val liveChatMessages by viewModel.liveChatMessages.collectAsState()
-    val quickGuestSession by viewModel.quickGuestSession.collectAsState()
-    val showQuickLoginDialog by viewModel.showQuickLoginDialog.collectAsState()
-    val isQuickLoginSubmitting by viewModel.isQuickLoginSubmitting.collectAsState()
-    val isLiveChatLoading by viewModel.isLiveChatLoading.collectAsState()
-    val isLiveChatSending by viewModel.isLiveChatSending.collectAsState()
-    val liveChatError by viewModel.liveChatError.collectAsState()
-    val liveChatSnackbarMessage by viewModel.liveChatSnackbarMessage.collectAsState()
-    val quickBannerDismissed by viewModel.quickBannerDismissed.collectAsState()
+    val liveChatMessages by viewModel.liveChatMessages.collectAsStateWithLifecycle()
+    val quickGuestSession by viewModel.quickGuestSession.collectAsStateWithLifecycle()
+    val showQuickLoginDialog by viewModel.showQuickLoginDialog.collectAsStateWithLifecycle()
+    val isQuickLoginSubmitting by viewModel.isQuickLoginSubmitting.collectAsStateWithLifecycle()
+    val isLiveChatLoading by viewModel.isLiveChatLoading.collectAsStateWithLifecycle()
+    val isLiveChatSending by viewModel.isLiveChatSending.collectAsStateWithLifecycle()
+    val liveChatError by viewModel.liveChatError.collectAsStateWithLifecycle()
+    val liveChatSnackbarMessage by viewModel.liveChatSnackbarMessage.collectAsStateWithLifecycle()
+    val quickBannerDismissed by viewModel.quickBannerDismissed.collectAsStateWithLifecycle()
 
     var pendingAdminPhotoProfile by remember { mutableStateOf<com.example.model.MarriageProfile?>(null) }
     var pendingAdminDeleteProfile by remember { mutableStateOf<com.example.model.MarriageProfile?>(null) }
@@ -302,12 +310,49 @@ fun KhatabaNativeApp(
                     Box(modifier = Modifier.weight(1f)) {
                         when (activeBottomTab) {
                             BottomNavTab.OFFERS -> {
+                                val offersGridState = rememberLazyGridState()
+                                val hasActiveFilters = searchQuery.isNotBlank() ||
+                                    genderFilter != "all" ||
+                                    (selectedCountry != "all" && selectedCountry.isNotBlank()) ||
+                                    (selectedCity != "all" && selectedCity.isNotBlank()) ||
+                                    selectedMatchmakerFilter.isNotBlank() ||
+                                    (maritalStatusFilter != "all" && maritalStatusFilter.isNotBlank()) ||
+                                    (marriageTypeFilter != "all" && marriageTypeFilter.isNotBlank()) ||
+                                    (ageRangeFilter != "all" && ageRangeFilter.isNotBlank())
+
+                                LaunchedEffect(offersGridState, paginatedProfiles.size, hasMoreProfilesToShow, isLoadingMoreProfiles) {
+                                    snapshotFlow {
+                                        val layoutInfo = offersGridState.layoutInfo
+                                        val totalItems = layoutInfo.totalItemsCount
+                                        val lastVisibleIndex = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+                                        totalItems > 0 && lastVisibleIndex >= (totalItems - 6)
+                                    }
+                                        .distinctUntilChanged()
+                                        .collect { nearEnd ->
+                                            if (nearEnd && hasMoreProfilesToShow && !isLoadingMoreProfiles) {
+                                                viewModel.loadMoreProfiles()
+                                            }
+                                        }
+                                }
+
+                                // عند تفعيل فلاتر بحث وقلة النتائج في الدفعة الحالية، نجلب دفعة إضافية تلقائياً
+                                LaunchedEffect(hasActiveFilters, paginatedProfiles.size, hasMoreProfilesToShow, isLoadingMoreProfiles) {
+                                    if (hasActiveFilters &&
+                                        paginatedProfiles.size < 10 &&
+                                        hasMoreProfilesToShow &&
+                                        !isLoadingMoreProfiles
+                                    ) {
+                                        viewModel.loadMoreProfiles()
+                                    }
+                                }
+
                                 PullToRefreshBox(
                                     isRefreshing = isRefreshing,
                                     onRefresh = { viewModel.refreshAllNow() },
                                     modifier = Modifier.fillMaxSize()
                                 ) {
                                     LazyVerticalGrid(
+                                        state = offersGridState,
                                         columns = GridCells.Fixed(2),
                                         modifier = Modifier.fillMaxSize(),
                                         contentPadding = PaddingValues(
@@ -633,8 +678,9 @@ fun KhatabaNativeApp(
                                             }
                                         } else {
                                             itemsIndexed(
-                                                items = filteredProfiles,
-                                                key = { _, item -> item.id }
+                                                items = paginatedProfiles,
+                                                key = { _, item -> item.id },
+                                                contentType = { _, _ -> "profile_card" }
                                             ) { _, profile ->
                                                 ProfileMagicCard(
                                                     profile = profile,
@@ -660,6 +706,63 @@ fun KhatabaNativeApp(
                                                         pendingAdminDeleteProfile = profile
                                                     }
                                                 )
+                                            }
+
+                                            if (isLoadingMoreProfiles || hasMoreProfilesToShow) {
+                                                item(
+                                                    key = "offers_pagination_footer",
+                                                    span = { GridItemSpan(2) },
+                                                    contentType = "pagination_footer"
+                                                ) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .padding(vertical = 12.dp),
+                                                        contentAlignment = Alignment.Center
+                                                    ) {
+                                                        if (isLoadingMoreProfiles) {
+                                                            Row(
+                                                                verticalAlignment = Alignment.CenterVertically,
+                                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                                            ) {
+                                                                CircularProgressIndicator(
+                                                                    color = KhatabaColors.SoftGold,
+                                                                    strokeWidth = 2.dp,
+                                                                    modifier = Modifier.size(18.dp)
+                                                                )
+                                                                Text(
+                                                                    text = "جاري تحميل المزيد من العروض...",
+                                                                    fontFamily = CairoFontFamily,
+                                                                    color = KhatabaColors.secondaryTextColor(isDarkMode),
+                                                                    fontSize = 12.sp,
+                                                                    fontWeight = FontWeight.SemiBold
+                                                                )
+                                                            }
+                                                        } else if (hasMoreProfilesToShow) {
+                                                            Box(
+                                                                modifier = Modifier
+                                                                    .clip(RoundedCornerShape(50))
+                                                                    .background(KhatabaColors.surfaceCardColor(isDarkMode))
+                                                                    .border(
+                                                                        1.dp,
+                                                                        KhatabaColors.subtleBorderColor(isDarkMode),
+                                                                        RoundedCornerShape(50)
+                                                                    )
+                                                                    .clickable { viewModel.loadMoreProfiles() }
+                                                                    .testTag("load_more_offers_button")
+                                                                    .padding(horizontal = 18.dp, vertical = 8.dp)
+                                                            ) {
+                                                                Text(
+                                                                    text = "تحميل المزيد من العروض",
+                                                                    fontFamily = CairoFontFamily,
+                                                                    color = KhatabaColors.primaryTextColor(isDarkMode),
+                                                                    fontSize = 12.sp,
+                                                                    fontWeight = FontWeight.Bold
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -833,7 +936,7 @@ fun KhatabaNativeApp(
             }
 
             if (showAddStoryModal) {
-                val storyPublishState by viewModel.storyPublishState.collectAsState()
+                val storyPublishState by viewModel.storyPublishState.collectAsStateWithLifecycle()
                 AddStoryDialog(
                     defaultCountry = currentMember?.country ?: "السعودية",
                     isPublishing = storyPublishState is com.example.interactions.SubmitState.Loading,
@@ -1150,7 +1253,9 @@ fun KhatabaNativeApp(
                 visible = toastMessage != null,
                 modifier = Modifier
                     .align(Alignment.TopCenter)
-                    .padding(top = 86.dp, start = 18.dp, end = 18.dp)
+                    .statusBarsPadding()
+                    .displayCutoutPadding()
+                    .padding(top = 56.dp, start = 18.dp, end = 18.dp)
             ) {
                 Box(
                     modifier = Modifier

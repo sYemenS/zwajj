@@ -194,7 +194,8 @@ fun MagicHeader(
                         ProfilePhotoView(
                             avatarUrl = userAvatarUrl,
                             contentDescription = "حسابي",
-                            modifier = Modifier.fillMaxSize()
+                            modifier = Modifier.fillMaxSize(),
+                            maxDimensionPx = 160
                         )
                     } else {
                         Text(text = "👤", fontSize = 15.sp)

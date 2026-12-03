@@ -17,8 +17,8 @@ android {
     applicationId = "com.aistudio.khatabamisyar.xyzabc"
     minSdk = 24
     targetSdk = 36
-    versionCode = 31
-    versionName = "31.0"
+    versionCode = 32
+    versionName = "32.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -90,8 +90,9 @@ dependencies {
   implementation(libs.androidx.compose.material3)
   implementation(libs.androidx.compose.ui)
   implementation(libs.androidx.compose.ui.graphics)
-  implementation(libs.androidx.compose.ui.tooling.preview)
-  implementation("androidx.appcompat:appcompat:1.6.1")
+  // implementation(libs.androidx.compose.ui.tooling.preview)
+  // implementation("androidx.appcompat:appcompat:1.6.1")
+  implementation(libs.androidx.fragment)
   implementation(libs.androidx.core.ktx)
   // implementation(libs.androidx.datastore.preferences)
   implementation(libs.androidx.lifecycle.runtime.compose)

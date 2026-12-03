@@ -94,7 +94,8 @@ fun ProfileMagicCard(
                 ProfilePhotoView(
                     avatarUrl = safeAvatar,
                     contentDescription = profile.name,
-                    modifier = Modifier.fillMaxSize()
+                    modifier = Modifier.fillMaxSize(),
+                    maxDimensionPx = 420
                 )
             } else {
                 // عرض رمزي أنيق وهادئ عند عدم وجود صورة عامة

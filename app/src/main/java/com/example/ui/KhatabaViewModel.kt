@@ -23,11 +23,15 @@ import com.example.model.containsForbiddenLiveChatLink
 import com.example.model.currentIsoTimestamp
 import com.example.model.generateSixDigitProfileId
 import com.example.model.getCountryDialCode
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -93,13 +97,24 @@ class KhatabaViewModel(application: Application) : AndroidViewModel(application)
 
     private var pendingPrivateChatTarget: LiveChatMessage? = null
 
+    companion object {
+        const val OFFERS_PAGE_SIZE = KhatabaRepository.PROFILES_PAGE_SIZE
+    }
+
+    val isLoadingMoreProfiles: StateFlow<Boolean> = repository.isLoadingMoreProfiles
+    val hasMoreRemoteProfiles: StateFlow<Boolean> = repository.hasMoreProfiles
+
+    private val _visibleProfilesLimit = MutableStateFlow(OFFERS_PAGE_SIZE)
+
     val liveChatMessages: StateFlow<List<LiveChatMessage>> = combine(
         liveChatRepository.messages,
         liveChatRepository.blockedUserIds
     ) { allMessages, blockedIds ->
         if (blockedIds.isEmpty()) allMessages
         else allMessages.filterNot { it.senderId.isNotBlank() && it.senderId in blockedIds }
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     init {
         liveChatRepository.reloadQuickGuestSession()
@@ -107,11 +122,31 @@ class KhatabaViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun refreshAllNow() {
+        _visibleProfilesLimit.value = OFFERS_PAGE_SIZE
         repository.refreshAllNow(isUserInitiated = true)
+    }
+
+    fun loadMoreProfiles() {
+        val currentLimit = _visibleProfilesLimit.value
+        val currentFilteredSize = filteredProfiles.value.size
+        if (currentFilteredSize > currentLimit) {
+            _visibleProfilesLimit.value = currentLimit + OFFERS_PAGE_SIZE
+            return
+        }
+        if (hasMoreRemoteProfiles.value && !isLoadingMoreProfiles.value) {
+            _visibleProfilesLimit.value = currentLimit + OFFERS_PAGE_SIZE
+            viewModelScope.launch {
+                repository.loadNextProfilesPage()
+            }
+        }
     }
 
     fun onAppResumed() {
         repository.onAppResumed()
+    }
+
+    fun onAppBackgrounded() {
+        repository.flushPendingLocalSavesNow()
     }
 
     private val _isMigratingToSupabase = MutableStateFlow(false)
@@ -287,11 +322,34 @@ class KhatabaViewModel(application: Application) : AndroidViewModel(application)
             quickMatch && genderMatch && countryMatch && cityMatch && mmMatch && favMatch &&
                 maritalMatch && typeMatch && ageMatch && queryMatch
         }.sortedWith(compareProfilesByTrendAndPhoto)
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, repository.profiles.value)
+    }
+        .flowOn(Dispatchers.Default)
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), repository.profiles.value)
 
-    val totalUnreadMessagesCount: StateFlow<Int> = combine(conversations) { arr ->
-        arr[0].sumOf { it.unreadCount }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+    val paginatedProfiles: StateFlow<List<MarriageProfile>> = combine(
+        filteredProfiles,
+        _visibleProfilesLimit
+    ) { list, limit ->
+        if (list.size <= limit) list else list.take(limit)
+    }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val hasMoreProfilesToShow: StateFlow<Boolean> = combine(
+        filteredProfiles,
+        _visibleProfilesLimit,
+        hasMoreRemoteProfiles
+    ) { list, limit, hasRemote ->
+        list.size > limit || hasRemote
+    }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+
+    val totalUnreadMessagesCount: StateFlow<Int> = conversations
+        .map { list -> list.sumOf { it.unreadCount } }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
 
     val notifications: StateFlow<List<AppNotificationItem>> = combine(
         conversations,
@@ -360,7 +418,10 @@ class KhatabaViewModel(application: Application) : AndroidViewModel(application)
             compareByDescending<AppNotificationItem> { it.isUnread }
                 .thenByDescending { it.timestamp }
         )
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    }
+        .flowOn(Dispatchers.Default)
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     fun showToast(msg: String) {
         _toastMessage.value = msg
@@ -456,6 +517,7 @@ class KhatabaViewModel(application: Application) : AndroidViewModel(application)
         _activeConversationId.value = null
         _selectedQuickTab.value = tab
         _selectedProfileForSpotlight.value = null
+        _visibleProfilesLimit.value = OFFERS_PAGE_SIZE
         if (tab == HeaderQuickTab.MATCHMAKERS_DIRECTORY) {
             _activeBottomTab.value = BottomNavTab.MATCHMAKERS
         } else {
@@ -464,35 +526,43 @@ class KhatabaViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun setSearchQuery(q: String) {
+        _visibleProfilesLimit.value = OFFERS_PAGE_SIZE
         _searchQuery.value = q
     }
 
     fun setGenderFilter(g: String) {
+        _visibleProfilesLimit.value = OFFERS_PAGE_SIZE
         _genderFilter.value = g
     }
 
     fun setCountryFilter(country: String) {
+        _visibleProfilesLimit.value = OFFERS_PAGE_SIZE
         _selectedCountry.value = country
         _selectedCity.value = "all"
     }
 
     fun setCityFilter(city: String) {
+        _visibleProfilesLimit.value = OFFERS_PAGE_SIZE
         _selectedCity.value = city
     }
 
     fun setMaritalStatusFilter(status: String) {
+        _visibleProfilesLimit.value = OFFERS_PAGE_SIZE
         _maritalStatusFilter.value = status
     }
 
     fun setMarriageTypeFilter(type: String) {
+        _visibleProfilesLimit.value = OFFERS_PAGE_SIZE
         _marriageTypeFilter.value = type
     }
 
     fun setAgeRangeFilter(range: String) {
+        _visibleProfilesLimit.value = OFFERS_PAGE_SIZE
         _ageRangeFilter.value = range
     }
 
     fun resetAllFilters() {
+        _visibleProfilesLimit.value = OFFERS_PAGE_SIZE
         _searchQuery.value = ""
         _genderFilter.value = "all"
         _selectedCountry.value = "all"

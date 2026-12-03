@@ -1,9 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.MyApplication" parent="Theme.AppCompat.NoActionBar">
-        <item name="android:statusBarColor">#FF120924</item>
-        <item name="android:navigationBarColor">#FF10061E</item>
+    <style name="Theme.MyApplication" parent="android:Theme.Material.NoActionBar">
         <item name="android:windowBackground">#FF120924</item>
-        <item name="android:windowLightStatusBar">false</item>
     </style>
 </resources>

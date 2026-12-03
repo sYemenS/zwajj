@@ -199,7 +199,8 @@ fun ProfileSpotlightScreen(
                             contentDescription = profile.name,
                             modifier = Modifier
                                 .fillMaxSize()
-                                .clickable { showPhotoZoomDialog = true }
+                                .clickable { showPhotoZoomDialog = true },
+                            maxDimensionPx = 960
                         )
                         Box(
                             modifier = Modifier
@@ -788,7 +789,8 @@ fun ProfileSpotlightScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(420.dp)
-                        .clip(RoundedCornerShape(18.dp))
+                        .clip(RoundedCornerShape(18.dp)),
+                    maxDimensionPx = 1080
                 )
                 Spacer(modifier = Modifier.height(10.dp))
                 Button(

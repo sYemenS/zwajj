@@ -1,10 +1,10 @@
 # ProGuard / R8 rules for Khataba Misyar Release Builds
-# Preserves stack traces, data models, Firebase/Firestore, OkHttp, Coroutines, and org.json
+# Preserves stack traces, data models, Supabase REST/Storage layer, Firebase/Firestore, OkHttp, Coil, Coroutines, and org.json
 
 -keepattributes SourceFile,LineNumberTable,Signature,InnerClasses,EnclosingMethod,*Annotation*
 
 # ------------------------------------------------------------------------------
-# App Data Models, Repositories & Serialization
+# App Data Models, Repositories & Supabase (Zwaj) Integration
 # ------------------------------------------------------------------------------
 -keep class com.example.model.** { *; }
 -keepclassmembers class com.example.model.** { *; }
@@ -13,8 +13,31 @@
 -keepclassmembers class com.example.data.** { *; }
 
 -keep class com.example.supabase.** { *; }
+-keepclassmembers class com.example.supabase.** { *; }
+
+-keep class com.example.profiles.** { *; }
+-keep class com.example.chat.** { *; }
+-keep class com.example.stories.** { *; }
+-keep class com.example.matchmakers.** { *; }
+-keep class com.example.interactions.** { *; }
+-keep class com.example.notifications.** { *; }
+-keep class com.example.safety.** { *; }
+-keep class com.example.search.** { *; }
 -keep class com.example.media.** { *; }
 -keep class com.example.auth.** { *; }
+
+# Keep any Supabase / Kotlinx Serialization annotations or generated serializers
+-keep class io.github.jan.supabase.** { *; }
+-dontwarn io.github.jan.supabase.**
+-keepattributes *Annotation*, InnerClasses
+-dontnote kotlinx.serialization.AnnotationsKt
+-keepclassmembers class kotlinx.serialization.json.** {
+    *** Companion;
+}
+-keepclasseswithmembers class kotlinx.serialization.json.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}
+-dontwarn kotlinx.serialization.**
 
 # ------------------------------------------------------------------------------
 # Firebase, Firestore, Firebase Auth & Google Play Services
@@ -38,11 +61,12 @@
 -dontwarn javax.annotation.**
 
 # ------------------------------------------------------------------------------
-# OkHttp & Okio
+# OkHttp, Okio & TLS (Used by SupabaseClient & Coil)
 # ------------------------------------------------------------------------------
 -keep class okhttp3.** { *; }
 -keep interface okhttp3.** { *; }
 -keep class okio.** { *; }
+-keep class javax.net.ssl.** { *; }
 -dontwarn okhttp3.**
 -dontwarn okio.**
 -dontwarn org.codehaus.mojo.animal_sniffer.IgnoreJRERequirement
@@ -66,13 +90,14 @@
 -dontwarn kotlinx.coroutines.**
 
 # ------------------------------------------------------------------------------
-# org.json
+# org.json (Used for Supabase PostgREST JSON parsing/serialization)
 # ------------------------------------------------------------------------------
 -keep class org.json.** { *; }
 -dontwarn org.json.**
 
 # ------------------------------------------------------------------------------
-# Coil Image Loader
+# Coil Image Loader (Global DiskCache & MemoryCache)
 # ------------------------------------------------------------------------------
 -keep class coil.** { *; }
+-keepclassmembers class coil.** { *; }
 -dontwarn coil.**
